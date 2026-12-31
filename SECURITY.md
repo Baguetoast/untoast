@@ -9,7 +9,11 @@ A host may run untoast, sometimes as root, on a world that a stranger sent. So u
 - It only writes files that Minecraft itself could have written: region files, `.mcc` files, `level.dat`, player and
   other data files.
 - An undo folder is checked as strictly as a world: its journal cannot name a file outside the world next to it.
-- Sizes, depths and lengths are bounded, so a crafted file cannot exhaust the memory or the stack.
+- Sizes, depths, lengths and counts are bounded. Opened, a chunk takes 64 MB of memory at most. A region file is read
+  whole, one per processor core, and refused above 2 GB: on a small shared machine, give untoast a memory limit, as you
+  would for any program that opens files from strangers.
+- What a world says of itself (its name, its folders) cannot send codes to your terminal, nor slip a command into the
+  lines that untoast suggests.
 - The code is Rust without any `unsafe` of its own. `untoast-core` never touches the disk.
 
 The web page does everything in your browser. Its content security policy only lets it talk to its own files.

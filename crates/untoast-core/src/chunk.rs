@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::nbt::{COMPOUND, INT_ARRAY, LIST, NbtError, Reader, STRING};
-use crate::pos::ChunkPos;
+use crate::pos::{ChunkPos, RegionPos};
 
 /// The three kinds of region files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ impl Kind {
 const MAX_STRUCTURES: usize = 256;
 
 /// A rectangle of chunks, both ends included.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Area {
     pub min: ChunkPos,
     pub max: ChunkPos,
@@ -50,6 +50,11 @@ pub struct Area {
 impl Area {
     pub fn chunks(self) -> impl Iterator<Item = ChunkPos> {
         (self.min.z..=self.max.z).flat_map(move |z| (self.min.x..=self.max.x).map(move |x| ChunkPos { x, z }))
+    }
+
+    pub fn regions(self) -> impl Iterator<Item = RegionPos> {
+        let (min, max) = (self.min.region(), self.max.region());
+        (min.z..=max.z).flat_map(move |z| (min.x..=max.x).map(move |x| RegionPos { x, z }))
     }
 
     pub fn contains(self, pos: ChunkPos) -> bool {

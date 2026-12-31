@@ -155,6 +155,9 @@ pub fn seed(nbt: &[u8]) -> Result<Option<i64>, NbtError> {
     Ok(seed)
 }
 
+/// Many times what the largest worlds hold.
+const MAX_OLD_STRUCTURES: usize = 1 << 18;
+
 /// Structures from `data/Village.dat` and its likes: up to 1.12.2 the chunks did
 /// not name theirs.
 pub fn old_structures(nbt: &[u8]) -> Result<Vec<Area>, NbtError> {
@@ -171,7 +174,7 @@ pub fn old_structures(nbt: &[u8]) -> Result<Vec<Area>, NbtError> {
                 let mut facts = Facts::default();
                 facts.structure(tag, r)?;
                 found.extend(facts.structures);
-                Ok(())
+                if found.len() > MAX_OLD_STRUCTURES { Err(NbtError::BadLength) } else { Ok(()) }
             })
         })
     })?;

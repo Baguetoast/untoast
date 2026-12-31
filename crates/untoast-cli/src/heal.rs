@@ -362,7 +362,8 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
         } else {
             paint(BAD, format!("{} damaged", ui::count(*damaged)))
         };
-        println!("  {:<22} {:>12} chunks  {state}", dimension_name(dimension), ui::count(*healthy));
+        let unit = if *healthy == 1 { "chunk " } else { "chunks" };
+        println!("  {:<22} {:>12} {unit}  {state}", dimension_name(dimension), ui::count(*healthy));
     }
     println!();
 

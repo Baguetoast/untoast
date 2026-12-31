@@ -65,6 +65,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   docker:
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

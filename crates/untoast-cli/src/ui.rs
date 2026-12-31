@@ -65,11 +65,21 @@ pub fn duration(seconds: u64) -> String {
 
 /// A path, ready to be pasted in a terminal.
 pub fn quote(path: &Path) -> String {
-    let text = path.display().to_string();
-    let plain = text.chars().all(|c| c.is_alphanumeric() || "/\\._-:".contains(c));
-    match plain {
-        true => text,
-        false if cfg!(windows) => format!("\"{text}\""),
+    quoted(&path.display().to_string(), cfg!(windows))
+}
+
+/// No name may turn into a command, whatever a stranger called the folder.
+fn quoted(text: &str, windows: bool) -> String {
+    if text.chars().all(|c| c.is_alphanumeric() || "/._-:".contains(c) || windows && c == '\\') {
+        return text.to_owned();
+    }
+    // What still means something between double quotes, in one Windows shell or the
+    // other. PowerShell also ends them at a curly quote.
+    let live = |c: char| "$`%!\"\u{201c}\u{201d}\u{201e}".contains(c);
+    match windows {
+        _ if text.contains(char::is_control) => "<its folder>".into(),
+        true if text.contains(live) => "<its folder>".into(),
+        true => format!("\"{text}\""),
         false => format!("'{}'", text.replace('\'', r"'\''")),
     }
 }
@@ -153,6 +163,12 @@ mod tests {
         assert_eq!(count(1_234_567), "1,234,567");
         assert_eq!(plural(1, "chunk"), "1 chunk");
         assert_eq!(plural(0, "chunk"), "0 chunks");
+        assert_eq!(quoted("/srv/world", false), "/srv/world");
+        assert_eq!(quoted("/srv/it's $(me)", false), r"'/srv/it'\''s $(me)'");
+        assert_eq!(quoted(r"C:\saves\New World", true), r#""C:\saves\New World""#);
+        for name in ["$(calc)", "%PATH%", "a\u{201d};calc", "a`nb", "a\nb"] {
+            assert_eq!(quoted(name, true), "<its folder>", "{name:?}");
+        }
         assert_eq!(duration(20), "1 minute");
         assert_eq!(duration(3 * 3600 + 100), "3 hours");
         assert_eq!(duration(400 * 86_400), "400 days");

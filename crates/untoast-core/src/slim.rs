@@ -8,7 +8,7 @@
 //! borders. So a margin of untouched chunks is kept around everything else, and a
 //! structure is kept whole as soon as part of it is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -156,36 +156,27 @@ pub fn plan(terrain: &[Summary], protected: &[ChunkPos], options: &Options) -> P
     for pos in protected {
         tally.protected += add(&mut keep, *pos);
     }
-    let mut structures: Vec<Area> =
-        terrain.iter().flat_map(|summary| &summary.structures).chain(&options.structures).copied().collect();
-    let mut complete = |keep: &mut HashMap<RegionPos, ChunkSet>| {
-        let mut added = 0;
-        structures.retain(|area| {
-            let touched = area.chunks().any(|pos| contains(keep, pos));
-            if touched {
-                added += area.chunks().map(|pos| add(keep, pos)).sum::<usize>();
-            }
-            !touched
-        });
-        added
-    };
-    tally.structures += complete(&mut keep);
 
-    let core: Vec<ChunkPos> =
-        keep.iter().flat_map(|(region, set)| set.iter().map(|index| region.chunk(index))).collect();
+    let mut structures = Structures::new(terrain, options);
+    let all = |keep: &HashMap<RegionPos, ChunkSet>| -> Vec<ChunkPos> {
+        keep.iter().flat_map(|(region, set)| set.iter().map(|index| region.chunk(index))).collect()
+    };
+    let reached = structures.reached_from(all(&keep), |pos| add(&mut keep, pos) > 0);
+    tally.structures += reached;
+
     let margin = options.margin as i32;
-    for pos in core {
+    let mut around = Vec::new();
+    for pos in all(&keep) {
         for (dx, dz) in (-margin..=margin).flat_map(|dz| (-margin..=margin).map(move |dx| (dx, dz))) {
-            tally.margin += add(&mut keep, ChunkPos::new(pos.x + dx, pos.z + dz));
+            let pos = ChunkPos::new(pos.x + dx, pos.z + dz);
+            if add(&mut keep, pos) > 0 {
+                around.push(pos);
+            }
         }
     }
-    // The margin, or a structure, may have reached into another structure.
-    loop {
-        match complete(&mut keep) {
-            0 => break,
-            added => tally.structures += added,
-        }
-    }
+    tally.margin = around.len();
+    // The margin may have reached into another structure.
+    tally.structures += structures.reached_from(around, |pos| add(&mut keep, pos) > 0);
 
     let mut remove = HashMap::new();
     for summary in terrain {
@@ -198,6 +189,48 @@ pub fn plan(terrain: &[Summary], protected: &[ChunkPos], options: &Options) -> P
         }
     }
     Plan { remove, tally }
+}
+
+/// The structures that nothing kept has touched yet, by region.
+struct Structures {
+    waiting: HashMap<RegionPos, Vec<Area>>,
+    /// Chunks that may still have to be added, so that a file full of overlapping
+    /// structures does not take forever.
+    missing: HashMap<RegionPos, Vec<ChunkPos>>,
+}
+
+impl Structures {
+    fn new(terrain: &[Summary], options: &Options) -> Self {
+        let known = terrain.iter().flat_map(|summary| &summary.structures).chain(&options.structures);
+        let known: HashSet<Area> = known.copied().collect();
+        let mut waiting: HashMap<RegionPos, Vec<Area>> = HashMap::new();
+        for area in known {
+            area.regions().for_each(|region| waiting.entry(region).or_default().push(area));
+        }
+        let chunks = |s: &Summary| s.present.iter().map(|index| s.pos.chunk(index)).collect();
+        Self { waiting, missing: terrain.iter().map(|s| (s.pos, chunks(s))).collect() }
+    }
+
+    /// Adds every structure that these chunks touch, then those that touch these,
+    /// and so on. Gives the number of chunks that `add` found new.
+    fn reached_from(&mut self, mut chunks: Vec<ChunkPos>, mut add: impl FnMut(ChunkPos) -> bool) -> usize {
+        let mut added = 0;
+        while let Some(pos) = chunks.pop() {
+            let Some(waiting) = self.waiting.get_mut(&pos.region()) else {
+                continue;
+            };
+            for area in waiting.extract_if(.., |area| area.contains(pos)) {
+                for region in area.regions() {
+                    let missing = self.missing.entry(region).or_default();
+                    let new = missing.extract_if(.., |pos| area.contains(*pos)).filter(|pos| add(*pos));
+                    let before = chunks.len();
+                    chunks.extend(new);
+                    added += chunks.len() - before;
+                }
+            }
+        }
+        added
+    }
 }
 
 fn contains(keep: &HashMap<RegionPos, ChunkSet>, pos: ChunkPos) -> bool {

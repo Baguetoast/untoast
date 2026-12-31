@@ -28,10 +28,10 @@ Toasted World  Minecraft 26.1  27.1 MB · world
   Overworld                     6,366 chunks  9 damaged
 
   dimensions/minecraft/overworld/region/r.0.0.mca
-    chunk 1, 1: its checksum is wrong  → complete copy found in this file
+    chunk 1, 1: its checksum is wrong  → an earlier save of it was still in this file
     chunk 30, 5: its compressed data is damaged  → 3 of its 5 sections can be saved
     …
-  9 damaged chunks in 3 files: 4 saved whole, 3 in part, 2 lost.
+  9 damaged chunks in 3 files. Saved: 4 from an older copy, 3 in part. Lost: 2.
   Repaired.
   The original files are in world.untoast-20261231-021727
 ```
@@ -48,7 +48,6 @@ A server crash, a full disk or a bad USB stick, and Minecraft greets you with on
 java.util.zip.ZipException: incorrect data check
 Chunk [12, -4] stream is truncated
 Region file r.0.-1.mca has truncated header
-Chunk file at [12, -4] is in the wrong location
 ```
 
 Then it does the worst possible thing: it generates a brand new chunk where your house was.
@@ -128,11 +127,15 @@ untoast repair world --backup world-from-last-month --apply
 
 For each damaged chunk, untoast tries the best remedy first:
 
-1. **A complete copy**, in the same file or in a backup. It takes the most recent one.
-2. **The same data, read more patiently.** The chunk is complete but its label is wrong: size, compression, position.
+1. **The chunk itself, read more patiently.** Often everything is there and only its label is wrong: size, compression,
+   position, checksum.
+2. **A complete copy**, in the same file or in a backup. It takes the most recent one, and says how much older it is.
 3. **The part that can still be read.** A chunk is a stack of independent 16×16×16 sections. The sound ones stay, the
    others become air. `--no-partial` turns this off.
 4. **Nothing left:** the chunk is taken out cleanly, and the game generates it again.
+
+When untoast can read something but not make sense of it, because of a mod or a later version, it leaves it in place and
+says so. It refuses a backup made from another seed: the same place there is somebody else's house.
 
 It also puts back `level.dat` from `level.dat_old`, and player files from their `.dat_old` or from your backup.
 
@@ -149,41 +152,49 @@ Minecraft counts the time players spend near each chunk. untoast removes those a
 someone comes back. It never removes:
 
 - the chunks around the visited ones, 2 by default (`--margin`),
-- the rest of a structure that someone visited, so no village is cut in half,
+- the rest of a structure when part of it stays, so no village is cut in half,
 - animals and monsters with a name, tamed or on a lead,
-- force-loaded chunks and the spawn,
-- the areas you name: `--keep -500,-500,500,500`.
+- force-loaded chunks, by you or by a mod, and the spawn,
+- the areas you name: `--keep -500,-500,500,500`,
+- the dimensions of mods, where nobody may ever walk but where things are stored, unless you name them with
+  `--dimension`.
+
+It also closes the holes that years of saving left in the files. The older copies that `repair` looks for are in those
+holes, so repair first: `slim` leaves damaged files alone.
 
 > [!IMPORTANT]
 > Did you generate your world in advance, with Chunky for example? Nobody has visited those chunks yet, so untoast would
-> remove them. Protect them with `--keep`. And after a big Minecraft update, regenerated land may not match its
-> neighbours: a larger `--margin` moves that seam away from your builds.
+> remove them. Protect them with `--keep`. Do not slim a map made in an editor such as WorldPainter: the game cannot make
+> it again. And after a big Minecraft update, regenerated land may not match its neighbours: a larger `--margin` moves
+> that seam away from your builds.
 
 ## Safe by default
 
 - **Nothing is written without `--apply`.** `check` never writes at all.
-- **Everything can be undone.** Original files move to a folder next to the world. `untoast undo <that folder>` puts them
-  back, and refuses if someone has played since, unless you insist.
+- **Everything can be undone.** Original files are kept in a folder next to the world. `untoast undo <that folder>` puts
+  them back, and refuses if someone has played since, unless you insist.
 - **Healthy chunks are copied byte for byte**, never decompressed and written again.
-- **A world that is open is left alone.** untoast sees the lock of a running game and refuses to write.
-- **A power cut is fine.** Each file is written next to the old one, then swapped.
+- **A world that is open is left alone.** untoast sees the lock of a running game and refuses to write. When it cannot
+  tell, it refuses too.
+- **A power cut is fine.** Each file is written next to the old one, then takes its place in one go. At no moment is a
+  file missing.
 - **Worlds from strangers are fine too.** Damaged or hostile data cannot make it read or write outside the world folder.
   See [SECURITY.md](SECURITY.md).
 
-We break worlds at random to test it: hundreds of runs of flipped bits, wiped sectors, cut files and swapped headers on
-real worlds. A second reader, written apart in another language, then checks that no healthy chunk was lost or changed.
-We also opened a partly repaired chunk with a real Minecraft 26.4.1 server: the saved blocks were in place, the rest was
-air, and the game did not complain.
+We break real worlds at random to test it: flipped bits, wiped sectors, cut files, swapped addresses, blank headers. A
+second reader, written apart in Python, then checks that no healthy chunk was lost or changed. You can run
+[the same test](tools/torture.py) on a copy of your world. We also opened a partly repaired chunk with a real Minecraft
+26.4.1 server: the saved blocks were in place, the rest was air, and the game did not complain.
 
 ## For hosts and panels
 
-It is fast: a world of 512 MB and 65,536 chunks is checked in about a second on a laptop. `--json` prints a report for
+It is fast: a world of 512 MB and 65,536 chunks is checked in half a second on a laptop. `--json` prints a report for
 your scripts, and the exit code tells the rest:
 
 | Code | Meaning |
 |---|---|
 | `0` | Healthy, or everything damaged was dealt with |
-| `1` | Damage remains |
+| `1` | Damage remains, or files were left alone because of it |
 | `2` | It could not work: wrong folder, world in use, disk error |
 
 Give it a server folder and it takes every world inside: `world`, `world_nether` and `world_the_end` on Paper. Files keep

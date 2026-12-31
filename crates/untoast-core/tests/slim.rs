@@ -97,6 +97,26 @@ fn the_margin_does_not_cut_a_structure_either() {
 }
 
 #[test]
+fn a_file_full_of_structures_is_planned_quickly() {
+    // Each one touches the next, and is as wide as they get.
+    let structures = (0..200_000).map(|i| {
+        let min = ChunkPos::new(i % 512, i / 512);
+        Area { min, max: ChunkPos::new(min.x + 127, min.z + 127) }
+    });
+    let summaries: Vec<_> = (0..4)
+        .map(|x| {
+            let visited = if x == 0 { &[(31, 31)][..] } else { &[] };
+            let all = region(visited, |c| Chunk { pos: ChunkPos::new(c.pos.x + x * 32, c.pos.z), ..c });
+            summary(&all, RegionPos::new(x, 0))
+        })
+        .collect();
+    let options = Options { structures: structures.collect(), ..options(0) };
+    let start = std::time::Instant::now();
+    assert_eq!(plan(&summaries, &[], &options).tally.removed, 0);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
 fn structures_from_old_worlds_count_too() {
     let bytes = region(&[(9, 4)], |c| c);
     let village = Area { min: ChunkPos::new(4, 4), max: ChunkPos::new(9, 5) };
