@@ -23,17 +23,17 @@ is uploaded, or on the command line of a server.
 
 ```console
 $ untoast repair world --apply
-My World  Minecraft 26.1  27.4 MB · world
+Toasted World  Minecraft 26.1  27.1 MB · world
 
-  Overworld                     6,428 chunks  9 damaged
+  Overworld                     6,366 chunks  9 damaged
 
   dimensions/minecraft/overworld/region/r.0.0.mca
     chunk 1, 1: its checksum is wrong  → complete copy found in this file
     chunk 30, 5: its compressed data is damaged  → 3 of its 5 sections can be saved
-  …
+    …
   9 damaged chunks in 3 files: 4 saved whole, 3 in part, 2 lost.
   Repaired.
-  The original files are in world.untoast-20261231-021500
+  The original files are in world.untoast-20261231-021727
 ```
 
 <p align="center">
@@ -172,6 +172,8 @@ someone comes back. It never removes:
 
 We break worlds at random to test it: hundreds of runs of flipped bits, wiped sectors, cut files and swapped headers on
 real worlds. A second reader, written apart in another language, then checks that no healthy chunk was lost or changed.
+We also opened a partly repaired chunk with a real Minecraft 26.4.1 server: the saved blocks were in place, the rest was
+air, and the game did not complain.
 
 ## For hosts and panels
 
