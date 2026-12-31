@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>untoast: repair a corrupted Minecraft world, in your browser</title>
+    <meta
+      name="description"
+      content="Free and open source. Finds and repairs corrupted chunks in Minecraft Java worlds, and makes worlds smaller. Your world never leaves your computer."
+    />
+    <!-- The promise that nothing is uploaded, kept by the browser: this page may only talk to its own files. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#fffbf3" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1b130d" media="(prefers-color-scheme: dark)" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="untoast: repair a corrupted Minecraft world" />
+    <meta property="og:description" content="Finds and repairs corrupted chunks, makes worlds smaller. In your browser, nothing is uploaded." />
+    <meta property="og:image" content="https://baguetoast.github.io/untoast/social.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://baguetoast.github.io/untoast/" />
+    <link rel="icon" href="icon-96.png" type="image/png" />
+    <link rel="apple-touch-icon" href="icon-180.png" />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="./"><img src="icon-96.png" alt="" width="40" height="40" />untoast</a>
+      <nav><a href="https://github.com/Baguetoast/untoast">GitHub</a></nav>
+    </header>
+
+    <main>
+      <section id="start" aria-labelledby="title">
+        <div class="hero">
+          <div>
+            <h1 id="title" tabindex="-1">Your Minecraft world is toast? Untoast&nbsp;it.</h1>
+            <p class="lead">
+              Finds corrupted chunks and repairs them. Makes worlds smaller, too. It all happens in this tab: your world
+              is never uploaded.
+            </p>
+          </div>
+          <img src="scene.webp" alt="" width="1400" height="705" />
+        </div>
+
+        <div id="drop">
+          <p><strong>Drop your world here</strong>, as a folder, a .zip or a .tar.gz</p>
+          <div class="choices">
+            <label class="button primary">
+              Choose a folder
+              <input type="file" webkitdirectory data-open="world" />
+            </label>
+            <label class="button">
+              Choose an archive
+              <input type="file" accept=".zip,.gz,.tgz,.tar" data-open="world" />
+            </label>
+          </div>
+          <p class="small">
+            Your browser may speak of an “upload”. It only means that this page can read the folder.
+          </p>
+        </div>
+        <p class="sample">No broken world at hand? <button type="button" class="link" id="sample">Try a toasted one</button></p>
+
+        <div class="columns">
+          <div>
+            <h2>Where is my world?</h2>
+            <dl>
+              <dt>Windows</dt>
+              <dd><code>%appdata%\.minecraft\saves</code></dd>
+              <dt>macOS</dt>
+              <dd><code>~/Library/Application Support/minecraft/saves</code></dd>
+              <dt>Linux</dt>
+              <dd><code>~/.minecraft/saves</code></dd>
+              <dt>Server</dt>
+              <dd>the <code>world</code> folder, or a backup from your panel</dd>
+            </dl>
+            <p>Stop the server or leave the world first. Java Edition only.</p>
+          </div>
+          <div>
+            <h2>What it can save</h2>
+            <p>
+              Minecraft often leaves an older copy of a chunk in the same file. untoast finds it. Otherwise it takes the
+              chunk from a backup, or keeps the part that can still be read. Healthy chunks are never touched.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <p id="error" role="alert" hidden></p>
+      <div id="busy" hidden>
+        <label for="progress" id="busy-label" role="status">Reading</label>
+        <progress id="progress"></progress>
+      </div>
+
+      <section id="report" aria-labelledby="world-name" hidden>
+        <div class="title">
+          <div>
+            <h1 id="world-name" tabindex="-1">World</h1>
+            <p id="world-facts"></p>
+          </div>
+          <label id="worlds" hidden>World in this folder <select></select></label>
+          <button type="button" id="again">Open another world</button>
+        </div>
+        <p id="verdict" role="status"></p>
+
+        <div class="work">
+          <div class="map">
+            <fieldset id="dimensions">
+              <legend class="hidden">Dimension</legend>
+            </fieldset>
+            <div class="frame">
+              <canvas
+                id="map"
+                tabindex="0"
+                role="img"
+                aria-label="Map of the chunks. Arrow keys move, plus and minus zoom, zero shows everything. Damaged chunks are listed below."
+              ></canvas>
+              <div class="zoom">
+                <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+                <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+                <button type="button" id="zoom-fit">Fit</button>
+              </div>
+              <output id="hover"></output>
+            </div>
+            <ul class="legend">
+              <li><i class="dough"></i>never visited</li>
+              <li><i class="toast"></i>the more you played there, the darker</li>
+              <li><i class="damaged"></i>damaged</li>
+            </ul>
+          </div>
+
+          <form id="work">
+            <fieldset id="damage">
+              <legend>
+                <label><input type="checkbox" name="repair" checked /> Repair</label>
+              </legend>
+              <p id="outcome"></p>
+              <label class="check">
+                <input type="checkbox" name="salvage" checked />
+                <span>Keep the readable part of a chunk that cannot be saved whole. The rest of it will be air.</span>
+              </label>
+              <div id="backup-hint">
+                <p>Have an older copy of this world? untoast can take the missing chunks from it, and nothing else.</p>
+                <div class="choices">
+                  <label class="button">Backup folder<input type="file" webkitdirectory data-open="backup" /></label>
+                  <label class="button">Backup archive<input type="file" accept=".zip,.gz,.tgz,.tar" data-open="backup" /></label>
+                </div>
+              </div>
+            </fieldset>
+
+            <fieldset>
+              <legend>
+                <label><input type="checkbox" name="slim" /> Make it smaller</label>
+              </legend>
+              <p id="gain"></p>
+              <div id="slim-options" hidden>
+                <p class="small">
+                  Removed chunks are generated again if someone goes there. Pets with a name, force-loaded chunks and
+                  structures you visited stay.
+                </p>
+                <label class="line">Untouched chunks to keep around <input type="number" name="margin" min="0" max="32" value="2" /></label>
+                <label class="line">Also remove chunks visited for less than, in seconds <input type="number" name="seconds" min="0" value="0" /></label>
+                <details>
+                  <summary>Keep an area whatever happens</summary>
+                  <button type="button" id="draw" aria-pressed="false">Draw it on the map</button>
+                  <label for="corners">or give two corners, in blocks</label>
+                  <span class="line">
+                    <input id="corners" placeholder="-500, -500, 500, 500" />
+                    <button type="button" id="add-area">Keep</button>
+                  </span>
+                  <ul id="areas"></ul>
+                </details>
+              </div>
+            </fieldset>
+
+            <fieldset class="take">
+              <legend>Take it home</legend>
+              <label class="check"><input type="radio" name="take" id="changed" checked /> <span>Only the files that change</span></label>
+              <label class="check"><input type="radio" name="take" id="whole" /> <span>The whole world</span></label>
+              <button class="button primary">Download the .zip</button>
+            </fieldset>
+
+            <div id="done" tabindex="-1" hidden>
+              <p><strong id="done-title"></strong></p>
+              <ol id="done-changed">
+                <li>Make a copy of your world folder.</li>
+                <li>Unzip this inside the world folder, and accept to replace files.</li>
+                <li>Play, look around, then delete the copy.</li>
+              </ol>
+              <p id="done-whole">Keep the original until you have looked around in the new one.</p>
+              <p class="small ad">
+                Tired of fixing worlds? <a href="https://baguetoast.com/games/minecraft">BagueToast</a> hosts Minecraft servers in
+                France, with a backup every day.
+              </p>
+            </div>
+          </form>
+        </div>
+
+        <details id="details" open>
+          <summary>Every damaged chunk</summary>
+          <div class="scroll" tabindex="0" role="region" aria-label="Damaged chunks">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">File</th>
+                  <th scope="col">What is wrong</th>
+                  <th scope="col">What untoast does</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p id="more" class="small"></p>
+        </details>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Baked by <a href="https://baguetoast.com">BagueToast</a>, game servers from France. Free software,
+        <a href="https://github.com/Baguetoast/untoast/blob/main/LICENSE">MIT license</a>.
+      </p>
+      <p>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</p>
+    </footer>
+  </body>
+</html>

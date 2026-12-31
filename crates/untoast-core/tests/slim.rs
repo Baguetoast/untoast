@@ -1,0 +1,153 @@
+//! What goes, what stays, and what must never be touched.
+
+use untoast_core::chunk::{Area, Kind};
+use untoast_core::region::Region;
+use untoast_core::repair::{self, diagnose};
+use untoast_core::slim::{self, Options, Plan, Summary, cared_for, plan, trim};
+use untoast_core::testkit::{self, Chunk, NO_EXTERNAL};
+use untoast_core::{ChunkPos, RegionPos};
+
+const ORIGIN: RegionPos = RegionPos::new(0, 0);
+
+fn summary(bytes: &[u8], pos: RegionPos) -> Summary {
+    let region = Region::new(bytes, pos, Kind::Terrain);
+    Summary::new(&diagnose(region, NO_EXTERNAL, &[], repair::Options::default()), pos)
+}
+
+/// A full region where only the given chunks were visited.
+fn region(visited: &[(i32, i32)], edit: impl Fn(Chunk) -> Chunk) -> Vec<u8> {
+    let chunks: Vec<_> = (0..1024)
+        .map(|i| {
+            let (x, z) = (i % 32, i / 32);
+            let seen = visited.contains(&(x, z));
+            edit(Chunk { sections: 1, ..Chunk::new(x, z).inhabited(if seen { 100 } else { 0 }) })
+        })
+        .collect();
+    testkit::terrain(&chunks)
+}
+
+fn removed(plan: &Plan, x: i32, z: i32) -> bool {
+    let pos = ChunkPos::new(x, z);
+    plan.remove.get(&pos.region()).is_some_and(|set| set.contains(pos.index()))
+}
+
+fn options(margin: u8) -> Options {
+    Options { margin, ..Options::default() }
+}
+
+#[test]
+fn keeps_visited_chunks_and_a_margin() {
+    let bytes = region(&[(10, 10)], |c| c);
+    let summaries = [summary(&bytes, ORIGIN)];
+    for margin in 0..4 {
+        let plan = plan(&summaries, &[], &options(margin));
+        let side = 2 * margin as usize + 1;
+        assert_eq!(plan.tally.visited, 1);
+        assert_eq!(plan.tally.margin, side * side - 1);
+        assert_eq!(plan.tally.removed, 1024 - side * side);
+        let m = margin as i32;
+        assert!(!removed(&plan, 10 + m, 10 - m));
+        assert!(removed(&plan, 11 + m, 10));
+    }
+}
+
+#[test]
+fn the_margin_crosses_region_borders() {
+    let here = region(&[(0, 5)], |c| c);
+    let neighbour: Vec<_> =
+        (0..1024).map(|i| Chunk { sections: 1, ..Chunk::new(i % 32 - 32, i / 32) }).collect();
+    let there = testkit::terrain(&neighbour);
+    let summaries = [summary(&here, ORIGIN), summary(&there, RegionPos::new(-1, 0))];
+    let plan = plan(&summaries, &[], &options(2));
+    assert!(!removed(&plan, -2, 5));
+    assert!(removed(&plan, -3, 5));
+    assert_eq!(plan.tally.removed, 2048 - 25);
+}
+
+#[test]
+fn a_structure_is_kept_whole_or_not_at_all() {
+    // One from chunk 4 to 9 that somebody entered, one that nobody saw.
+    let bytes = region(&[(9, 4)], |c| match (c.pos.x, c.pos.z) {
+        (4, 4) => c.structure([4 * 16, 60, 4 * 16, 9 * 16 + 3, 90, 5 * 16 + 1]),
+        (20, 20) => c.structure([20 * 16, 60, 20 * 16, 23 * 16, 90, 23 * 16]),
+        _ => c,
+    });
+    let plan = plan(&[summary(&bytes, ORIGIN)], &[], &options(0));
+    assert_eq!(plan.tally.structures, 11);
+    assert!(!removed(&plan, 4, 5));
+    assert!(removed(&plan, 20, 20));
+    assert_eq!(plan.tally.removed, 1024 - 12);
+}
+
+#[test]
+fn a_garbled_structure_box_cannot_keep_the_whole_world() {
+    let bytes =
+        region(&[(0, 0)], |c| if c.pos.x == 0 { c.structure([i32::MIN, 0, 0, i32::MAX, 0, 9]) } else { c });
+    let plan = plan(&[summary(&bytes, ORIGIN)], &[], &options(0));
+    assert_eq!(plan.tally.structures, 0);
+}
+
+#[test]
+fn keeps_what_it_is_told_to() {
+    let bytes = region(&[], |c| c);
+    let area = Area { min: ChunkPos::new(1, 1), max: ChunkPos::new(2, 3) };
+    let options = Options { keep: vec![area], margin: 0, ..Options::default() };
+    let plan = plan(&[summary(&bytes, ORIGIN)], &[ChunkPos::new(30, 30), ChunkPos::new(900, 0)], &options);
+    assert_eq!((plan.tally.protected, plan.tally.removed), (7, 1017));
+    assert!(!removed(&plan, 30, 30));
+}
+
+#[test]
+fn never_touches_a_damaged_file() {
+    let mut bytes = region(&[], |c| c);
+    bytes[3] = 0xff;
+    bytes[0] = 0xff;
+    let summary = summary(&bytes, ORIGIN);
+    assert!(summary.frozen);
+    assert_eq!(plan(&[summary], &[], &options(0)).tally.removed, 0);
+}
+
+#[test]
+fn never_removes_a_chunk_that_does_not_say_how_long_it_was_lived_in() {
+    let mut summary = summary(&region(&[], |c| c), ORIGIN);
+    summary.inhabited[5] = -1;
+    summary.protected.insert(5);
+    assert!(!removed(&plan(&[summary], &[], &options(0)), 5, 0));
+}
+
+#[test]
+fn trimming_keeps_the_rest_byte_for_byte() {
+    let bytes = region(&[(3, 3), (4, 3)], |c| c);
+    let plan = plan(&[summary(&bytes, ORIGIN)], &[], &options(0));
+    let region = Region::new(&bytes, ORIGIN, Kind::Terrain);
+    let trimmed = trim(region, NO_EXTERNAL, &plan.remove[&ORIGIN]).bytes;
+    let seen = |x| Chunk { sections: 1, ..Chunk::new(x, 3).inhabited(100) };
+    assert_eq!(trimmed, testkit::terrain(&[seen(3), seen(4)]));
+}
+
+#[test]
+fn entities_leave_with_their_chunk_but_pets_keep_theirs() {
+    let (wild, pet) = (ChunkPos::new(1, 1), ChunkPos::new(8, 8));
+    let bytes = testkit::file(
+        ORIGIN,
+        [(wild, testkit::entities(wild, None)), (pet, testkit::entities(pet, Some("Rex")))],
+    );
+    let entities = Region::new(&bytes, ORIGIN, Kind::Entities);
+    let diagnosis = diagnose(entities, NO_EXTERNAL, &[], repair::Options::default());
+    let pets = cared_for(&diagnosis, ORIGIN);
+    assert_eq!(pets, [pet]);
+
+    let plan = plan(&[summary(&region(&[], |c| c), ORIGIN)], &pets, &options(0));
+    assert!(!removed(&plan, 8, 8));
+    let trimmed = trim(entities, NO_EXTERNAL, &plan.remove[&ORIGIN]).bytes;
+    assert_eq!(trimmed, testkit::file(ORIGIN, [(pet, testkit::entities(pet, Some("Rex")))]));
+}
+
+#[test]
+fn an_emptied_region_becomes_an_empty_file() {
+    let bytes = region(&[], |c| c);
+    let plan = slim::plan(&[summary(&bytes, ORIGIN)], &[], &options(2));
+    assert!(
+        trim(Region::new(&bytes, ORIGIN, Kind::Terrain), NO_EXTERNAL, &plan.remove[&ORIGIN]).bytes.is_empty()
+    );
+}

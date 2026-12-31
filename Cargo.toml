@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/untoast-core", "crates/untoast-cli", "crates/untoast-wasm"]
+default-members = ["crates/untoast-core", "crates/untoast-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/Baguetoast/untoast"
+homepage = "https://github.com/Baguetoast/untoast"
+authors = ["BagueToast"]
+
+[workspace.dependencies]
+untoast-core = { path = "crates/untoast-core", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Tests decompress a lot: optimise a little, and keep debug info light.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
