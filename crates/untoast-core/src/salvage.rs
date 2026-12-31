@@ -147,7 +147,7 @@ fn read_entries<'a>(r: &mut Reader<'a>, entries: &mut Vec<Entry<'a>>, nested: &m
             Ok(None) => return true,
             Err(_) => return false,
         };
-        let complete = if (name, tag) == (b"Level", COMPOUND) {
+        let complete = if (name, tag) == (b"Level", COMPOUND) && !*nested {
             *nested = true;
             read_entries(r, entries, nested)
         } else {
@@ -340,6 +340,16 @@ fn indexes_exist(data: &[i64], values: usize, len: usize, min_bits: u32) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_inside_levels_do_not_exhaust_the_stack() {
+        let mut nbt = vec![COMPOUND, 0, 0];
+        for _ in 0..1_000_000 {
+            nbt.extend([COMPOUND, 0, 5]);
+            nbt.extend(b"Level");
+        }
+        assert!(salvage(&nbt, Kind::Terrain, ChunkPos::new(0, 0), Some(4000)).is_none());
+    }
 
     #[test]
     fn packed_indexes_in_both_layouts() {

@@ -41,6 +41,8 @@ pub struct Outcome {
     dimensions: Vec<Dimension>,
     /// Files left alone because they are damaged.
     skipped: Vec<String>,
+    /// Links that were not followed.
+    links: Vec<String>,
     applied: bool,
     undo: Option<PathBuf>,
 }
@@ -139,6 +141,7 @@ pub fn run(root: PathBuf, settings: &Settings) -> Result<Outcome> {
         after: after.into_inner(),
         dimensions,
         skipped,
+        links: world.links,
         applied: settings.apply && written.into_inner() > 0,
         undo: changes.and_then(|changes| changes.undo_folder().map(ToOwned::to_owned)),
         world: root,
@@ -199,11 +202,10 @@ fn trim(
 }
 
 pub fn print(outcome: &Outcome, settings: &Settings) {
-    let mut title = paint(BOLD, outcome.name.as_deref().unwrap_or("Unnamed world"));
-    if let Some(version) = &outcome.version {
-        title += &format!("  Minecraft {version}");
-    }
-    println!("{title}  {}\n", paint(DIM, outcome.world.display()));
+    let title = ui::title(outcome.name.as_deref(), outcome.version.as_deref());
+    println!("{title}  {}", paint(DIM, outcome.world.display()));
+    ui::links(&outcome.links);
+    println!();
 
     for Dimension { path, tally } in &outcome.dimensions {
         println!(

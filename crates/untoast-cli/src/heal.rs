@@ -1,7 +1,6 @@
 //! `check` and `repair`: the same work, the second one writes.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 
 use anstream::println;
@@ -16,6 +15,7 @@ use untoast_core::repair::{self, Backup, FileFault, Problem, Remedy, Report, dia
 use untoast_core::world::{dimension_name, region_path};
 
 use crate::changes::Changes;
+use crate::disk;
 use crate::files::{BackupIndex, Lock, RegionFile, World};
 use crate::ui::{self, BAD, BOLD, DIM, GOOD, Progress, WARN, paint, plural};
 
@@ -42,6 +42,8 @@ pub struct Outcome {
     damaged: usize,
     regions: Vec<RegionOutcome>,
     files: Vec<DatOutcome>,
+    /// Links that were not followed, so what is behind them was not checked.
+    links: Vec<String>,
     applied: bool,
     undo: Option<PathBuf>,
 }
@@ -116,6 +118,7 @@ pub fn run(root: PathBuf, settings: &Settings) -> Result<Outcome> {
         damaged: regions.iter().map(|r| r.report.problems.len()).sum(),
         regions,
         files,
+        links: world.links,
         applied: settings.apply,
         undo,
         world: root,
@@ -204,7 +207,7 @@ pub fn write_region(world: &World, file: &RegionFile, built: Built, changes: &Ch
 fn heal_dats(world: &World, backups: &[BackupIndex], changes: Option<&Changes>) -> Result<Vec<DatOutcome>> {
     let mut broken = Vec::new();
     let mut look = |path: &str, strict: bool| -> Result<()> {
-        let fault = match fs::read(world.root.join(path)) {
+        let fault = match disk::read(&world.root.join(path)) {
             Ok(bytes) if strict => dat::read(&bytes).err(),
             Ok(bytes) => dat::check_loosely(&bytes).err(),
             Err(_) if path == "level.dat" => None,
@@ -215,7 +218,7 @@ fn heal_dats(world: &World, backups: &[BackupIndex], changes: Option<&Changes>) 
             return Ok(());
         }
         let twin = format!("{path}_old");
-        let own = fs::read(world.root.join(&twin)).ok().map(|bytes| (twin, bytes));
+        let own = disk::read(&world.root.join(&twin)).ok().map(|bytes| (twin, bytes));
         let others = backups
             .iter()
             .filter_map(|backup| Some((backup.world.root.display().to_string(), backup.dat(path)?)));
@@ -239,10 +242,7 @@ fn heal_dats(world: &World, backups: &[BackupIndex], changes: Option<&Changes>) 
 const DETAILS: usize = 12;
 
 pub fn print(outcome: &Outcome, settings: &Settings) {
-    let mut title = paint(BOLD, outcome.name.as_deref().unwrap_or("Unnamed world"));
-    if let Some(version) = &outcome.version {
-        title += &format!("  Minecraft {version}");
-    }
+    let title = ui::title(outcome.name.as_deref(), outcome.version.as_deref());
     println!("{title}  {}", paint(DIM, format!("{} · {}", ui::size(outcome.size), outcome.world.display())));
     if outcome.in_use {
         println!(
@@ -253,6 +253,7 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
             )
         );
     }
+    ui::links(&outcome.links);
     println!();
 
     let mut dimensions: BTreeMap<&str, (usize, usize)> = BTreeMap::new();

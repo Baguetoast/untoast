@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use anstream::println;
 use anstyle::{AnsiColor, Style};
 
 pub const GOOD: Style = AnsiColor::Green.on_default();
@@ -51,6 +52,23 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// The name of a world comes from its level.dat: it may hold anything, even codes
+/// that a terminal would obey.
+pub fn title(name: Option<&str>, version: Option<&str>) -> String {
+    let clean = |text: &str| text.chars().filter(|c| !c.is_control()).take(120).collect::<String>();
+    let mut title = paint(BOLD, clean(name.unwrap_or("Unnamed world")));
+    if let Some(version) = version {
+        title += &format!("  Minecraft {}", clean(version));
+    }
+    title
+}
+
+pub fn links(links: &[String]) {
+    for link in links {
+        println!("{}", paint(WARN, format!("{link} is a link: it was left out. Give its folder instead.")));
+    }
+}
+
 /// A counter on stderr, only when somebody is watching.
 pub struct Progress {
     label: &'static str,
@@ -88,6 +106,13 @@ impl Drop for Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_world_name_cannot_drive_the_terminal() {
+        let title = title(Some("\x1b]0;pwned\x07My\nworld"), Some("26.1\x1b[2J"));
+        assert!(title.contains("]0;pwnedMyworld") && !title.contains('\n') && !title.contains('\x07'));
+        assert!(!title.contains("\x1b[2J"));
+    }
 
     #[test]
     fn numbers_are_readable() {

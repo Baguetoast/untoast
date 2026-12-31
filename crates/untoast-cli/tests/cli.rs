@@ -337,3 +337,29 @@ fn a_world_in_use_is_not_touched() {
     game.wait().unwrap();
     run(&["repair", path, "--apply"], 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn links_lead_nowhere_and_it_is_said() {
+    use std::os::unix::fs::symlink;
+    let mut bytes = terrain(&chunks());
+    spoil(&mut bytes, 3);
+    let world = World::new(&[("DIM1/region/r.0.0.mca", terrain(&chunks()))]);
+    let outside = world.root.parent().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("r.0.0.mca"), &bytes).unwrap();
+    symlink(&outside, world.root.join("region")).unwrap();
+    symlink(outside.join("r.0.0.mca"), world.root.join("DIM1/region/r.1.0.mca")).unwrap();
+
+    let text = run(&["repair", world.root.to_str().unwrap(), "--apply"], 0);
+    assert!(text.contains("region is a link"), "{text}");
+    assert!(text.contains("DIM1/region/r.1.0.mca is a link"), "{text}");
+    assert_eq!(fs::read(outside.join("r.0.0.mca")).unwrap(), bytes);
+
+    // In a server folder a linked world is left alone. Named, it is fine.
+    let server = world.root.parent().unwrap().join("server");
+    fs::create_dir(&server).unwrap();
+    symlink(&world.root, server.join("world")).unwrap();
+    assert!(run(&["check", server.to_str().unwrap()], 2).contains("no Minecraft Java world"));
+    run(&["check", server.join("world").to_str().unwrap()], 0);
+}

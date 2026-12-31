@@ -12,7 +12,7 @@ pub const LZ4: u8 = 4;
 pub const CUSTOM: u8 = 127;
 
 /// Nothing Minecraft writes comes close. Stops decompression bombs.
-const MAX_OUTPUT: usize = 512 << 20;
+const MAX_OUTPUT: usize = 128 << 20;
 
 /// What came out of the decompressor.
 pub struct Decoded {

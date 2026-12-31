@@ -1,6 +1,7 @@
 //! Your Minecraft world is toast? Untoast it.
 
 mod changes;
+mod disk;
 mod files;
 mod heal;
 mod slim;

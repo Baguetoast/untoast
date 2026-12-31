@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::disk;
+
 const JOURNAL: &str = "journal.txt";
 const FILES: &str = "files";
 const HEADER: &str = "untoast undo folder, version 1";
@@ -60,32 +62,30 @@ impl Changes {
     }
 
     fn change(&self, path: &str, bytes: Option<&[u8]>) -> Result<()> {
-        let target = self.world.join(path);
-        let old = match fs::metadata(&target) {
-            Ok(meta) => Some(meta),
+        let target = disk::resolve(&self.world, path)?;
+        let old = match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => Some(meta),
+            Ok(_) => bail!("it is not a plain file"),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let fresh = target.with_extension("untoast-tmp");
         if let Some(bytes) = bytes {
-            let mut file = File::create(&fresh)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            same_owner(&fresh, old.as_ref().unwrap_or(&fs::metadata(&self.world)?), old.is_some())?;
+            let like = old.clone().map_or_else(|| fs::metadata(&self.world), Ok)?;
+            disk::prepare(&target, bytes, &like)?;
         }
         if let Some(vault) = self.vault()? {
-            let kept = vault.path.join(FILES).join(path);
+            let files = vault.path.join(FILES);
             // Changed twice: the first version is the one to keep.
-            if !kept.exists() {
+            if !files.join(path).exists() {
                 vault.note(if old.is_some() { "changed" } else { "created" }, path)?;
-            }
-            if old.is_some() && !kept.exists() {
-                fs::create_dir_all(kept.parent().expect("inside the vault"))?;
-                move_file(&target, &kept)?;
+                if old.is_some() {
+                    disk::create_folders(&files, path, &fs::metadata(&self.world)?)?;
+                    disk::move_file(&target, &files.join(path))?;
+                }
             }
         }
         match bytes {
-            Some(_) => fs::rename(&fresh, &target)?,
+            Some(_) => disk::commit(&target)?,
             None if target.exists() => fs::remove_file(&target)?,
             None => {}
         }
@@ -123,7 +123,8 @@ impl Vault {
     }
 
     fn fill(path: PathBuf, world: &Path) -> Result<Self> {
-        let mut journal = File::create(path.join(JOURNAL))?;
+        disk::own(&path, &fs::metadata(world)?);
+        let mut journal = File::create_new(path.join(JOURNAL))?;
         writeln!(journal, "{HEADER}\nworld\t{}", world.display())?;
         journal.sync_all()?;
         Ok(Self { path, journal: Mutex::new(journal) })
@@ -136,67 +137,99 @@ impl Vault {
     }
 }
 
-/// The world an undo folder belongs to.
+/// The world an undo folder belongs to: the one it sits next to, or in.
+///
+/// The journal names it too, but anyone who can write there could point it at the
+/// world of somebody else.
 pub fn world_of(vault: &Path) -> Result<PathBuf> {
-    let journal = fs::read_to_string(vault.join(JOURNAL))
+    let journal = read_journal(vault)?;
+    let vault = plain(vault.canonicalize()?);
+    let folder = vault.parent().context("an undo folder cannot be a whole disk")?;
+    let stem = vault.file_name().and_then(|name| name.to_str()).and_then(|name| name.split_once(".untoast-"));
+    let beside = stem.map(|(name, _)| folder.join(name));
+    if let Some(world) = beside.filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())) {
+        return Ok(world);
+    }
+    if folder.join("level.dat").exists() || folder.join("region").exists() {
+        return Ok(folder.to_owned());
+    }
+    let recorded = journal.lines().nth(1).and_then(|line| line.strip_prefix("world\t")).unwrap_or("its world");
+    bail!("the world of this undo folder is not next to it. Put it back beside {recorded:?} first.")
+}
+
+fn read_journal(vault: &Path) -> Result<String> {
+    let journal = disk::read(&vault.join(JOURNAL))
         .with_context(|| format!("{} is not an untoast undo folder", vault.display()))?;
-    let mut lines = journal.lines();
-    if lines.next() != Some(HEADER) {
+    let journal = String::from_utf8_lossy(&journal).into_owned();
+    if journal.lines().next() != Some(HEADER) {
         bail!("{} was not written by this version of untoast", vault.display());
     }
-    let world = lines.next().and_then(|line| line.strip_prefix("world\t")).map(PathBuf::from);
-    // Folders move, containers mount them elsewhere: trust the neighbour first.
-    let stem = vault.file_name().and_then(|name| name.to_str()).and_then(|name| name.split_once(".untoast-"));
-    let inside =
-        vault.parent().filter(|parent| parent.join("level.dat").exists() || parent.join("region").exists());
-    let beside = stem.and_then(|(name, _)| Some(vault.parent()?.join(name)));
-    [inside.map(Path::to_owned), beside, world]
-        .into_iter()
-        .flatten()
-        .find(|path| path.is_dir())
-        .context("the world this folder belongs to is gone")
+    Ok(journal)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Changed,
+    Created,
+}
+
+/// What was done, in order.
+fn steps(vault: &Path) -> Result<Vec<(Step, String)>> {
+    let journal = read_journal(vault)?;
+    // A line cut by a power failure announces something that was never done.
+    let complete = journal.rfind('\n').map_or("", |end| &journal[..end]);
+    complete
+        .lines()
+        .skip(2)
+        .map(|line| {
+            let (step, path) = match line.split_once('\t') {
+                Some(("changed", path)) => (Step::Changed, path),
+                Some(("created", path)) => (Step::Created, path),
+                _ => bail!("the journal of {} makes no sense: {line:?}", vault.display()),
+            };
+            if !disk::ordinary(path) {
+                bail!("the journal of {} names {path:?}, which is no file of a world", vault.display());
+            }
+            Ok((step, path.to_owned()))
+        })
+        .collect()
 }
 
 /// Files the game has written since. Going back would lose what they gained.
 pub fn played_since(vault: &Path, world: &Path) -> Result<usize> {
-    let journal = vault.join(JOURNAL);
     // Every file was written just before its line in the journal. Some disks
     // only count in steps of two seconds.
-    let end = fs::metadata(&journal)?.modified()? + Duration::from_secs(2);
-    let written = |path: &str| fs::metadata(world.join(path)).and_then(|meta| meta.modified());
-    Ok(fs::read_to_string(&journal)?
-        .lines()
-        .skip(2)
-        .filter_map(|line| Some(line.split_once('\t')?.1))
-        .filter(|path| written(path).is_ok_and(|time| time > end))
-        .count())
+    let end = fs::metadata(vault.join(JOURNAL))?.modified()? + Duration::from_secs(2);
+    let written = |path: &str| fs::symlink_metadata(world.join(path)).and_then(|meta| meta.modified());
+    Ok(steps(vault)?.iter().filter(|(_, path)| written(path).is_ok_and(|time| time > end)).count())
 }
 
 /// Puts everything back and removes the undo folder. Gives the number of files.
 pub fn undo(vault: &Path, world: &Path) -> Result<usize> {
-    let journal = fs::read_to_string(vault.join(JOURNAL))?;
-    let mut count = 0;
-    for line in journal.lines().skip(2).collect::<Vec<_>>().into_iter().rev() {
-        let Some((what, path)) = line.split_once('\t') else {
-            continue;
-        };
-        let target = world.join(path);
-        match what {
-            "changed" => {
-                let kept = vault.join(FILES).join(path);
+    let files = vault.join(FILES);
+    // Everything is looked at before anything is touched.
+    let steps = steps(vault)?
+        .into_iter()
+        .map(|(step, path)| {
+            let target = disk::resolve(world, &path)?;
+            let kept = disk::resolve(&files, &path)?;
+            match fs::symlink_metadata(&kept) {
+                Ok(meta) if !meta.is_file() => bail!("{} is not a plain file", kept.display()),
                 // Absent when the run stopped just before moving it.
-                if kept.exists() {
-                    move_file(&kept, &target).with_context(|| format!("cannot restore {path}"))?;
-                    count += 1;
-                }
+                found => Ok((step, found.is_ok(), kept, target)),
             }
-            "created" if target.exists() => {
-                fs::remove_file(&target).with_context(|| format!("cannot remove {path}"))?;
-                count += 1;
-            }
-            _ => {}
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut count = 0;
+    for (step, is_kept, kept, target) in steps.iter().rev() {
+        if *step == Step::Changed && *is_kept {
+            disk::move_file(kept, target).with_context(|| format!("cannot restore {}", target.display()))?;
+            count += 1;
+        } else if *step == Step::Created && fs::symlink_metadata(target).is_ok() {
+            fs::remove_file(target).with_context(|| format!("cannot remove {}", target.display()))?;
+            count += 1;
         }
-        let _ = fs::remove_file(target.with_extension("untoast-tmp"));
+        let _ = disk::clear(target);
     }
     fs::remove_dir_all(vault)?;
     Ok(count)
@@ -209,17 +242,6 @@ fn plain(path: PathBuf) -> PathBuf {
     short.map(PathBuf::from).unwrap_or(path)
 }
 
-fn move_file(from: &Path, to: &Path) -> Result<()> {
-    match fs::rename(from, to) {
-        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
-            fs::copy(from, to)?;
-            File::open(to)?.sync_all()?;
-            Ok(fs::remove_file(from)?)
-        }
-        other => Ok(other?),
-    }
-}
-
 #[cfg(unix)]
 fn same_disk(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -229,27 +251,6 @@ fn same_disk(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 fn same_disk(_: &Path, _: &Path) -> bool {
     true
-}
-
-/// Run as root on a server, a file must still belong to the game afterwards.
-#[cfg(unix)]
-fn same_owner(path: &Path, like: &fs::Metadata, is_file: bool) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-    let current = fs::metadata(path)?;
-    if (current.uid(), current.gid()) != (like.uid(), like.gid()) {
-        // Only root may do this. Without it the owner is already the right one,
-        // or there is nothing we can do.
-        let _ = chown(path, Some(like.uid()), Some(like.gid()));
-    }
-    if is_file {
-        fs::set_permissions(path, fs::Permissions::from_mode(like.mode()))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn same_owner(_: &Path, _: &fs::Metadata, _: bool) -> Result<()> {
-    Ok(())
 }
 
 /// `20261231-021500`, in UTC.
@@ -274,6 +275,10 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    const A: &str = "region/r.0.0.mca";
+    const B: &str = "region/r.0.1.mca";
+    const C: &str = "region/c.40.2.mcc";
+
     #[test]
     fn dates() {
         let at = |seconds| timestamp(UNIX_EPOCH + Duration::from_secs(seconds));
@@ -288,24 +293,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let world = dir.path().join("world");
         fs::create_dir_all(world.join("region")).unwrap();
-        for (name, text) in [("level.dat", "level"), ("region/a", "one"), ("region/b", "two")] {
+        for (name, text) in [("level.dat", "level"), (A, "one"), (B, "two")] {
             fs::write(world.join(name), text).unwrap();
         }
         let changes = Changes::begin(&world, true).unwrap();
-        changes.write("region/a", b"new").unwrap();
-        changes.write("region/a", b"newer").unwrap();
-        changes.delete("region/b").unwrap();
-        changes.write("region/c", b"created").unwrap();
+        changes.write(A, b"new").unwrap();
+        changes.write(A, b"newer").unwrap();
+        changes.delete(B).unwrap();
+        changes.write(C, b"created").unwrap();
         let vault = changes.undo_folder().unwrap().to_owned();
         drop(changes);
-        assert_eq!(fs::read(world.join("region/a")).unwrap(), b"newer");
-        assert!(!world.join("region/b").exists());
+        assert_eq!(fs::read(world.join(A)).unwrap(), b"newer");
+        assert!(!world.join(B).exists());
 
         assert_eq!(world_of(&vault).unwrap().canonicalize().unwrap(), world.canonicalize().unwrap());
         undo(&vault, &world).unwrap();
-        assert_eq!(fs::read(world.join("region/a")).unwrap(), b"one");
-        assert_eq!(fs::read(world.join("region/b")).unwrap(), b"two");
-        assert!(!world.join("region/c").exists());
+        assert_eq!(fs::read(world.join(A)).unwrap(), b"one");
+        assert_eq!(fs::read(world.join(B)).unwrap(), b"two");
+        assert!(!world.join(C).exists());
         assert!(!vault.exists());
     }
 
@@ -313,18 +318,18 @@ mod tests {
     fn a_world_played_since_is_noticed() {
         let dir = tempfile::tempdir().unwrap();
         let world = dir.path().join("world");
-        fs::create_dir_all(&world).unwrap();
-        fs::write(world.join("a"), "one").unwrap();
-        fs::write(world.join("b"), "two").unwrap();
+        fs::create_dir_all(world.join("region")).unwrap();
+        fs::write(world.join(A), "one").unwrap();
+        fs::write(world.join(B), "two").unwrap();
         let changes = Changes::begin(&world, true).unwrap();
         assert!(changes.undo_folder().is_none(), "nothing was changed yet");
-        changes.write("a", b"new").unwrap();
-        changes.delete("b").unwrap();
+        changes.write(A, b"new").unwrap();
+        changes.delete(B).unwrap();
         let vault = changes.undo_folder().unwrap();
         assert_eq!(played_since(vault, &world).unwrap(), 0);
 
         let later = SystemTime::now() + Duration::from_secs(60);
-        File::create(world.join("b")).unwrap().set_modified(later).unwrap();
+        File::create(world.join(B)).unwrap().set_modified(later).unwrap();
         assert_eq!(played_since(vault, &world).unwrap(), 1);
     }
 
@@ -334,5 +339,73 @@ mod tests {
         assert!(world_of(dir.path()).is_err());
         fs::write(dir.path().join(JOURNAL), "something else").unwrap();
         assert!(world_of(dir.path()).is_err());
+    }
+
+    /// A world with an undo folder that a stranger wrote.
+    fn forged(journal: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (world, vault) = (dir.path().join("world"), dir.path().join("world.untoast-1"));
+        fs::create_dir_all(world.join("region")).unwrap();
+        fs::create_dir_all(vault.join("files/region")).unwrap();
+        fs::write(dir.path().join("server.properties"), "mine").unwrap();
+        fs::write(vault.join(JOURNAL), format!("{HEADER}\nworld\t/etc\n{journal}")).unwrap();
+        (dir, world, vault)
+    }
+
+    #[test]
+    fn a_forged_journal_reaches_nothing_outside_the_world() {
+        for line in [
+            "created\t../server.properties",
+            "created\tregion/../../server.properties",
+            "created\t/etc/hosts",
+            "changed\tserver.properties",
+            "nonsense\tregion/r.0.0.mca",
+        ] {
+            // The first line is fine, and must not be carried out either.
+            let (dir, world, vault) = forged(&format!("changed\t{A}\n{line}\n"));
+            fs::write(vault.join("files").join(A), "kept").unwrap();
+            assert!(undo(&vault, &world).is_err(), "{line:?}");
+            assert!(played_since(&vault, &world).is_err(), "{line:?}");
+            assert!(dir.path().join("server.properties").exists());
+            assert!(!world.join(A).exists());
+        }
+    }
+
+    #[test]
+    fn the_journal_does_not_choose_the_world() {
+        let (dir, world, vault) = forged("");
+        assert_eq!(world_of(&vault).unwrap(), world.canonicalize().unwrap());
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::rename(&vault, elsewhere.join("world.untoast-1")).unwrap();
+        let error = world_of(&elsewhere.join("world.untoast-1")).unwrap_err().to_string();
+        assert!(error.contains("/etc"), "it still says where it came from: {error}");
+    }
+
+    #[test]
+    fn a_journal_cut_by_a_power_failure_still_works() {
+        let (_dir, world, vault) = forged(&format!("changed\t{A}\nchanged\tregion/r.0"));
+        fs::write(vault.join("files").join(A), "kept").unwrap();
+        assert_eq!(undo(&vault, &world).unwrap(), 1);
+        assert_eq!(fs::read(world.join(A)).unwrap(), b"kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let (dir, world, vault) = forged(&format!("changed\t{A}\n"));
+        symlink(dir.path().join("server.properties"), vault.join("files").join(A)).unwrap();
+        assert!(undo(&vault, &world).is_err(), "a link in the undo folder");
+
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("r.0.0.mca"), "theirs").unwrap();
+        fs::remove_dir_all(world.join("region")).unwrap();
+        symlink(&outside, world.join("region")).unwrap();
+        let changes = Changes::begin(&world, true).unwrap();
+        assert!(changes.write(A, b"new").is_err());
+        assert!(changes.delete(A).is_err());
+        assert_eq!(fs::read(outside.join("r.0.0.mca")).unwrap(), b"theirs");
     }
 }

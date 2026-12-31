@@ -10,6 +10,8 @@ use untoast_core::pos::{RegionPos, external_file_name};
 use untoast_core::world::{self, Item, is_overworld};
 use untoast_core::{ChunkPos, dat};
 
+use crate::disk;
+
 pub struct RegionFile {
     /// Relative to the world, with `/`.
     pub path: String,
@@ -25,6 +27,8 @@ pub struct World {
     pub players: Vec<String>,
     pub data: Vec<String>,
     pub size: u64,
+    /// Links to region files, or to folders that may hold some. Not followed.
+    pub links: Vec<String>,
 }
 
 impl World {
@@ -35,11 +39,13 @@ impl World {
             players: Vec::new(),
             data: Vec::new(),
             size: 0,
+            links: Vec::new(),
         };
         world.walk("").with_context(|| format!("cannot read {}", root.display()))?;
         world.regions.sort_by_key(|file| std::cmp::Reverse(file.size));
         world.players.sort();
         world.data.sort();
+        world.links.sort();
         Ok(world)
     }
 
@@ -50,17 +56,33 @@ impl World {
                 continue;
             };
             let path = if folder.is_empty() { name.clone() } else { format!("{folder}/{name}") };
-            if entry.file_type()?.is_dir() {
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
                 if !name.contains(".untoast-") {
                     self.walk(&path)?;
                 }
                 continue;
             }
-            // Follows symbolic links, and shrugs at broken ones.
-            let Ok(meta) = fs::metadata(entry.path()) else {
+            if meta.is_symlink() {
+                let holds_chunks = |path: &str| {
+                    let region = |folder: &str| format!("{folder}/r.0.0.mca");
+                    disk::ordinary(path)
+                        || disk::ordinary(&region(path))
+                        || disk::ordinary(&region(&format!("{path}/region")))
+                        || path == "dimensions"
+                };
+                if holds_chunks(&path) && entry.path().exists() {
+                    self.links.push(path);
+                }
                 continue;
-            };
+            }
+            if !meta.is_file() {
+                continue;
+            }
             self.size += meta.len();
+            if !disk::ordinary(&path) {
+                continue;
+            }
             match world::classify(&path) {
                 Some(Item::Region { dimension, kind, pos }) => {
                     self.regions.push(RegionFile { path, dimension, kind, pos, size: meta.len() });
@@ -75,13 +97,13 @@ impl World {
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
         let path = self.root.join(path);
-        fs::read(&path).with_context(|| format!("cannot read {}", path.display()))
+        disk::read(&path).with_context(|| format!("cannot read {}", path.display()))
     }
 
     pub fn level(&self) -> dat::Level {
         ["level.dat", "level.dat_old"]
             .iter()
-            .filter_map(|name| fs::read(self.root.join(name)).ok())
+            .filter_map(|name| disk::read(&self.root.join(name)).ok())
             .filter_map(|bytes| dat::read(&bytes).ok())
             .find_map(|nbt| dat::Level::read(&nbt).ok())
             .unwrap_or_default()
@@ -91,14 +113,14 @@ impl World {
     pub fn external<'a>(&'a self, region: &'a RegionFile) -> impl Fn(ChunkPos) -> Option<Vec<u8>> + 'a {
         move |pos| {
             let path = world::region_path(&region.dimension, region.kind, &external_file_name(pos));
-            fs::read(self.root.join(path)).ok()
+            disk::read(&self.root.join(path)).ok()
         }
     }
 
     pub fn forced_chunks(&self, dimension: &str) -> Vec<ChunkPos> {
         world::forced_chunk_paths(dimension)
             .iter()
-            .filter_map(|path| fs::read(self.root.join(path)).ok())
+            .filter_map(|path| disk::read(&self.root.join(path)).ok())
             .filter_map(|bytes| dat::read(&bytes).ok())
             .flat_map(|nbt| dat::forced_chunks(&nbt).unwrap_or_default())
             .collect()
@@ -142,7 +164,7 @@ impl BackupIndex {
             }
             _ => vec![path.to_owned()],
         };
-        twin.iter().find_map(|path| fs::read(self.world.root.join(path)).ok())
+        twin.iter().find_map(|path| disk::read(&self.world.root.join(path)).ok())
     }
 }
 
@@ -157,7 +179,11 @@ pub fn find_worlds(path: &Path) -> Result<Vec<PathBuf>> {
     let mut worlds: Vec<PathBuf> = fs::read_dir(path)
         .with_context(|| format!("cannot read {}", path.display()))?
         .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| !path.to_string_lossy().contains(".untoast-") && is_world(path))
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let own = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+            own && !name.contains(".untoast-") && !name.contains(char::is_control) && is_world(path)
+        })
         .collect();
     worlds.sort();
     if worlds.is_empty() {
@@ -184,7 +210,7 @@ pub struct Lock {
 impl Lock {
     pub fn take(root: &Path) -> Result<Self, InUse> {
         // Absent in some copies, or on a read-only disk: nothing can be told.
-        let Ok(file) = File::options().read(true).write(true).open(root.join("session.lock")) else {
+        let Ok(file) = disk::open(&root.join("session.lock"), true) else {
             return Ok(Self { _file: None });
         };
         if try_lock(&file) { Ok(Self { _file: Some(file) }) } else { Err(InUse) }
