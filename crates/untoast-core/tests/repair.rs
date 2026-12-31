@@ -76,7 +76,7 @@ fn the_latest_copy_wins() {
     // Region files keep old copies of chunks around. Put a stale one last.
     let new = Chunk::new(0, 0).updated(900).inhabited(1);
     let old = Chunk::new(0, 0).updated(100).inhabited(1);
-    let mut bytes = testkit::terrain(&[new.clone()]);
+    let mut bytes = testkit::terrain(std::slice::from_ref(&new));
     bytes.extend_from_slice(&testkit::terrain(&[old])[2 * SECTOR..]);
     bytes[..SECTOR].fill(0);
     assert_eq!(repair(&bytes), testkit::terrain(&[new]));

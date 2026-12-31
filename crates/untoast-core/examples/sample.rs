@@ -43,14 +43,16 @@ fn minutes(x: i32, z: i32) -> i64 {
 fn generated(x: i32, z: i32) -> bool {
     let near =
         |r: i32| (-r..=r).step_by(3).any(|dz| (-r..=r).step_by(3).any(|dx| minutes(x + dx, z + dz) > 0));
-    near(9) && (near(6) || (x * 7 + z * 13).rem_euclid(5) > 0)
+    let chance = (x.wrapping_mul(73_856_093) ^ z.wrapping_mul(19_349_663)).wrapping_mul(83_492_791) >> 16;
+    near(9) && (near(6) || chance.rem_euclid(8) > 1)
 }
 
 fn main() {
     let folder = std::env::args().nth(1).expect("give a folder");
     let world = Path::new(&folder).join("Toasted World");
-    fs::create_dir_all(world.join("region")).unwrap();
-    fs::create_dir_all(world.join("entities")).unwrap();
+    let overworld = world.join("dimensions/minecraft/overworld");
+    fs::create_dir_all(overworld.join("region")).unwrap();
+    fs::create_dir_all(overworld.join("entities")).unwrap();
     fs::write(world.join("level.dat"), level("Toasted World")).unwrap();
 
     for (rx, rz) in (-2..2).flat_map(|z| (-2..2).map(move |x| (x, z))) {
@@ -71,11 +73,11 @@ fn main() {
             continue;
         }
         toast(&mut bytes, pos);
-        fs::write(world.join("region").join(pos.file_name()), bytes).unwrap();
+        fs::write(overworld.join("region").join(pos.file_name()), bytes).unwrap();
     }
     let cow = ChunkPos::new(-31, -14);
     let bytes = file(cow.region(), [(cow, entities(cow, Some("Lost but loved")))]);
-    fs::write(world.join("entities").join(cow.region().file_name()), bytes).unwrap();
+    fs::write(overworld.join("entities").join(cow.region().file_name()), bytes).unwrap();
 }
 
 /// What a crash and a tired disk do to a file.

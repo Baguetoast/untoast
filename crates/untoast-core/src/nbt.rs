@@ -130,7 +130,7 @@ impl<'a> Reader<'a> {
             self.skip(tag)?;
             &[]
         };
-        Ok(raw.chunks_exact(4).map(|c| i32::from_be_bytes(c.try_into().expect("four bytes"))))
+        Ok(raw.as_chunks().0.iter().map(|four| i32::from_be_bytes(*four)))
     }
 
     /// A long array, as an iterator. Other tags are skipped and give nothing.
@@ -142,7 +142,7 @@ impl<'a> Reader<'a> {
             self.skip(tag)?;
             &[]
         };
-        Ok(raw.chunks_exact(8).map(|c| i64::from_be_bytes(c.try_into().expect("eight bytes"))))
+        Ok(raw.as_chunks().0.iter().map(|eight| i64::from_be_bytes(*eight)))
     }
 
     /// Element type and count of a list whose tag was just read.

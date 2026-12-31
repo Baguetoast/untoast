@@ -55,7 +55,7 @@ struct Dimension {
 }
 
 enum Seen {
-    Terrain(Summary),
+    Terrain(Box<Summary>),
     Pets(Vec<ChunkPos>),
     Damaged,
 }
@@ -96,7 +96,7 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
                 if summary.frozen {
                     skipped.push(file.path.clone());
                 }
-                terrain.entry(&file.dimension).or_default().push(summary);
+                terrain.entry(&file.dimension).or_default().push(*summary);
             }
             Some(Seen::Pets(chunks)) => pets.entry(&file.dimension).or_default().extend(chunks),
             Some(Seen::Damaged) => skipped.push(file.path.clone()),
@@ -163,7 +163,7 @@ fn look(world: &World, file: &RegionFile) -> Result<Option<Seen>> {
     let diagnosis = diagnose(region, &external, &[], repair::Options::default());
     let summary = Summary::new(&diagnosis, file.pos);
     Ok(Some(match file.kind {
-        Kind::Terrain => Seen::Terrain(summary),
+        Kind::Terrain => Seen::Terrain(Box::new(summary)),
         _ if summary.frozen => Seen::Damaged,
         _ => Seen::Pets(cared_for(&diagnosis, file.pos)),
     }))

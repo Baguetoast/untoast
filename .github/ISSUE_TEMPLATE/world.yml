@@ -1,0 +1,29 @@
+name: A world is not repaired well
+description: Damage that untoast misses, or repairs badly.
+labels: [world]
+body:
+  - type: textarea
+    id: output
+    attributes:
+      label: What untoast says
+      description: The result of `untoast check <world> --verbose`, or a picture of the web page.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you see in the game
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Minecraft version, and server software if any
+      placeholder: 26.1 with Paper
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: The damaged file, if you can share it
+      description: Put the `.mca` file in a .zip, as it was before any repair. It holds blocks and animals, not players.

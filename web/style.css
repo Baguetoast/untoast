@@ -676,3 +676,21 @@ footer {
     border-bottom: 1px solid var(--line);
   }
 }
+
+.columns p + h2 {
+  margin-top: 1.75rem;
+}
+
+.messages {
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.messages li + li {
+  margin-top: 0.35rem;
+}
+
+.messages code {
+  overflow-wrap: anywhere;
+}

@@ -82,7 +82,7 @@ impl TryFrom<String> for ChunkSet {
             return Err(WRONG);
         }
         let mut set = Self::default();
-        for (i, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+        for (i, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let pair = std::str::from_utf8(pair).map_err(|_| WRONG)?;
             let byte = u8::from_str_radix(pair, 16).map_err(|_| WRONG)?;
             set.0[i / 8] |= u64::from(byte) << (i % 8 * 8);

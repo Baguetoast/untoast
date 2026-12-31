@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, OpenOptions};
 
 use crate::disk;
 use crate::files::Spot;
@@ -131,10 +131,11 @@ impl Vault {
     fn fill(path: PathBuf, dir: Dir, world: &Spot) -> Result<Self> {
         dir.create_dir(FILES)?;
         let files = dir.open_dir(FILES)?;
+        // Before the folder changes hands, and never over a file that is there.
+        let mut journal = dir.open_with(JOURNAL, OpenOptions::new().write(true).create_new(true))?.into_std();
         let owner = world.dir.dir_metadata()?;
         disk::own(&files, &owner);
         disk::own(&dir, &owner);
-        let mut journal = dir.create(JOURNAL)?.into_std();
         writeln!(journal, "{HEADER}\nworld\t{}", world.path.display())?;
         journal.sync_all()?;
         Ok(Self { path, files, journal: Mutex::new(journal) })
@@ -169,15 +170,16 @@ impl Undo {
     pub fn open(path: &Path) -> Result<Self> {
         let stranger = || format!("{} is not an untoast undo folder", path.display());
         let path = plain(path.canonicalize().with_context(stranger)?);
-        let vault = disk::folder(&path).with_context(stranger)?;
+        // Everything is then looked up from the folder above: no link leads out of it.
+        let name = path.file_name().and_then(|name| name.to_str()).with_context(stranger)?.to_owned();
+        let above = path.parent().with_context(stranger)?;
+        let parent = disk::folder(above)?;
+        let vault = parent.open_dir(&name).with_context(stranger)?;
         let journal = disk::read(&vault, JOURNAL).with_context(stranger)?;
         let journal = String::from_utf8_lossy(&journal);
         if journal.lines().next() != Some(HEADER) {
             bail!("{} was not written by this version of untoast", path.display());
         }
-        let name = path.file_name().and_then(|name| name.to_str()).with_context(stranger)?.to_owned();
-        let above = path.parent().with_context(stranger)?;
-        let parent = disk::parent(&vault)?;
         let beside = name.split_once(MARK).map(|(world, _)| world).filter(|w| !matches!(*w, "" | "." | ".."));
         let world = if let Some(world) = beside.filter(|world| is_folder(&parent, world)) {
             Spot { path: above.join(world), dir: parent.open_dir(world)? }
