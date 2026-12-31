@@ -357,7 +357,7 @@ mod tests {
 
     fn world(files: &[(&str, &str)]) -> (tempfile::TempDir, Spot) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("world");
+        let path = plain(dir.path().canonicalize().unwrap()).join("world");
         fs::create_dir_all(path.join("region")).unwrap();
         for (name, text) in files {
             fs::write(path.join(name), text).unwrap();
