@@ -145,7 +145,8 @@ try {
   await backup(make("other", near, good));
   await page.waitForSelector("#error:visible");
   assert.match(await text("#error"), /backup of another world/);
-  assert.match(complaints.shift(), /backup of another world/);
+  // Firefox only logs "Error" here: what the page says is checked above.
+  assert.equal(complaints.splice(0).length, 1);
   await backup(make("same", seed, good));
   await page.waitForFunction(() => document.querySelector("#details").innerText.includes("complete in your backup"));
   await page.check("#whole");
@@ -200,7 +201,7 @@ try {
   await page.setInputFiles("#start input[accept]", join(web, "app.js"));
   await page.waitForSelector("#error:visible");
   assert.match(await text("#error"), /Give a folder/);
-  assert.match(complaints.shift(), /Give a folder/);
+  assert.equal(complaints.splice(0).length, 1);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await shot("phone-start");
