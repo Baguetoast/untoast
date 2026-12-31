@@ -3,10 +3,11 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 
 const { chromium, firefox, webkit } = await import(process.env.PLAYWRIGHT ?? "playwright").then((m) => m.default ?? m);
 const web = resolve(import.meta.dirname, "..");
@@ -36,6 +37,14 @@ const check = (world) => {
   } catch (error) {
     return JSON.parse(error.stdout)[0];
   }
+};
+/** A level.dat with nothing but a name and a seed. */
+const level = (name, seed) => {
+  const text = (value) => Buffer.concat([Buffer.from([0, value.length]), Buffer.from(value)]);
+  const long = Buffer.alloc(8);
+  long.writeBigInt64BE(seed);
+  const parts = [[10], text(""), [10], text("Data"), [8], text("LevelName"), text(name), [4], text("RandomSeed"), long, [0, 0]];
+  return gzipSync(Buffer.concat(parts.map((part) => Buffer.from(part))));
 };
 const sample = join(unzip(join(web, "sample.zip"), "sample"), "Toasted World");
 const before = check(sample);
@@ -108,6 +117,43 @@ try {
   await page.setInputFiles("#backup-hint input[webkitdirectory]", mended);
   await page.waitForFunction(() => document.querySelector("#details").innerText.includes("complete in your backup"));
   await shot("backup");
+
+  // A world with trouble of every other kind.
+  const file = "region/r.0.0.mca";
+  const good = readFileSync(join(mended, "dimensions/minecraft/overworld", file));
+  const player = "playerdata/0f1e2d3c-0000-4000-8000-000000000000.dat";
+  const make = (name, seed, bytes) => {
+    const folder = join(work, name, "Home");
+    for (const path of ["region", "DIM7/region", "playerdata"]) mkdirSync(join(folder, path), { recursive: true });
+    writeFileSync(join(folder, "level.dat"), level("Home", seed));
+    writeFileSync(join(folder, file), bytes);
+    writeFileSync(join(folder, "DIM7", file), good);
+    writeFileSync(join(folder, `${player}_old`), level("a player", 0n));
+    return folder;
+  };
+  // Two seeds that JavaScript takes for the same number.
+  const [seed, near] = [-4172144997902289642n, -4172144997902289641n];
+  const blank = make("blank", seed, Buffer.alloc(good.length));
+  await page.click("#again");
+  await page.setInputFiles("#start input[webkitdirectory]", blank);
+  await page.waitForSelector("#report:visible");
+  const rows = await text("#details tbody");
+  assert.match(rows, /the file header is blank\s+Nothing in it can be read: left as it is/);
+  assert.match(rows, /the file is missing\s+Saved: good copy in .*_old/);
+  assert.match(await text("#spared"), /DIM7 is left alone: a mod made it/);
+  const backup = async (folder) => page.setInputFiles("#backup-hint input[webkitdirectory]", folder);
+  await backup(make("other", near, good));
+  await page.waitForSelector("#error:visible");
+  assert.match(await text("#error"), /backup of another world/);
+  assert.match(complaints.shift(), /backup of another world/);
+  await backup(make("same", seed, good));
+  await page.waitForFunction(() => document.querySelector("#details").innerText.includes("complete in your backup"));
+  await page.check("#whole");
+  const whole = join(unzip((await download("blank.zip")).path, "restored"), "Home");
+  const restored = check(whole);
+  assert.deepEqual([restored.damaged, restored.files.length], [0, 0]);
+  assert.equal(restored.chunks, check(join(work, "same", "Home")).chunks);
+  assert.ok(existsSync(join(whole, player)));
 
   // Something that is not a world.
   await page.click("#again");

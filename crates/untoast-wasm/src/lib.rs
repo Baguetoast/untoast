@@ -8,7 +8,7 @@ use untoast_core::chunk::Kind;
 use untoast_core::pos::{CHUNKS, external_file_name};
 use untoast_core::region::{Built, Region};
 use untoast_core::repair::{Backup, Diagnosis, Options, Report, diagnose};
-use untoast_core::slim::{self, Summary, Tally, cared_for};
+use untoast_core::slim::{self, Doubt, Summary, Tally, cared_for};
 use untoast_core::world::{self, Item, dimension_name, is_overworld, region_path};
 use untoast_core::{ChunkPos, RegionPos, dat, pos::ChunkSet};
 use wasm_bindgen::prelude::*;
@@ -64,11 +64,41 @@ pub fn classify(paths: Vec<String>) -> Result<String, Failure> {
     json(&paths.iter().map(known).collect::<Vec<_>>())
 }
 
+fn read_level(bytes: &[u8]) -> Result<dat::Level, Failure> {
+    let nbt = dat::read(bytes).map_err(|e| e.to_string())?;
+    dat::Level::read(&nbt).map_err(|e| e.to_string())
+}
+
 /// Reads `level.dat`.
 #[wasm_bindgen]
 pub fn level(bytes: &[u8]) -> Result<String, Failure> {
+    #[derive(Serialize)]
+    struct Shown {
+        name: Option<String>,
+        version: Option<String>,
+        /// As text: JavaScript would round it.
+        seed: Option<String>,
+    }
+    let dat::Level { name, version, seed, .. } = read_level(bytes)?;
+    json(&Shown { name, version, seed: seed.map(|seed| seed.to_string()) })
+}
+
+/// The seed, from the file that holds it since 26.1.
+#[wasm_bindgen]
+pub fn seed(bytes: &[u8]) -> Result<Option<String>, Failure> {
     let nbt = dat::read(bytes).map_err(|e| e.to_string())?;
-    json(&dat::Level::read(&nbt).map_err(|e| e.to_string())?)
+    Ok(dat::seed(&nbt).map_err(|e| e.to_string())?.map(|seed| seed.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn seed_path() -> String {
+    world::SEED.to_owned()
+}
+
+/// Chunks around the world spawn, from `level.dat`, when it is in this dimension.
+#[wasm_bindgen]
+pub fn spawn_chunks(bytes: &[u8], dimension: &str) -> Result<String, Failure> {
+    json(&read_level(bytes)?.spawn_chunks(dimension))
 }
 
 /// Says what is wrong with a `.dat` file, or nothing.
@@ -88,6 +118,24 @@ pub fn forced_chunk_paths(dimension: &str) -> Vec<String> {
 pub fn forced_chunks(bytes: &[u8]) -> Result<String, Failure> {
     let nbt = dat::read(bytes).map_err(|e| e.to_string())?;
     json(&dat::forced_chunks(&nbt).map_err(|e| e.to_string())?)
+}
+
+/// Where the structures of a dimension were listed up to 1.12.2.
+#[wasm_bindgen]
+pub fn old_structure_paths(dimension: &str) -> Vec<String> {
+    world::old_structure_paths(dimension)
+}
+
+#[wasm_bindgen]
+pub fn old_structures(bytes: &[u8]) -> Result<String, Failure> {
+    let nbt = dat::read(bytes).map_err(|e| e.to_string())?;
+    json(&dat::old_structures(&nbt).map_err(|e| e.to_string())?)
+}
+
+/// Why a dimension is better left alone, or `null`.
+#[wasm_bindgen]
+pub fn doubt(dimension: &str, summaries: &str) -> Result<String, Failure> {
+    json(&Doubt::about(dimension, &parse::<Vec<Summary>>(summaries)?))
 }
 
 /// Decides what goes in one dimension.
@@ -207,22 +255,28 @@ impl Job {
         let copy = &self.copies[0];
         let external = |pos: ChunkPos| copy.external.get(&pos).cloned();
         let region = Region::new(&copy.bytes, self.pos, self.kind);
-        if region.header_cut() {
+        if copy.bytes.is_empty() || region.header_cut() {
             return Ok(None);
         }
-        let built = slim::trim(region, &external, &parse(remove)?);
-        Ok((built.bytes.len() < copy.bytes.len()).then(|| self.output(built)))
+        let remove: ChunkSet = parse(remove)?;
+        let gone = remove.iter().filter(|index| region.is_external(*index)).map(|index| self.path(index));
+        let gone = gone.collect();
+        let built = slim::trim(region, &external, &remove);
+        let smaller = built.bytes.len() < copy.bytes.len();
+        Ok(smaller.then(|| Output { gone, ..self.output(built) }))
+    }
+
+    /// Where the `.mcc` file of a chunk goes.
+    fn path(&self, index: usize) -> String {
+        region_path(&self.dimension, self.kind, &external_file_name(self.pos.chunk(index)))
     }
 
     fn output(&self, built: Built) -> Output {
         let external = built.external.into_iter();
         Output {
             bytes: built.bytes,
-            external: external
-                .map(|(pos, bytes)| {
-                    (region_path(&self.dimension, self.kind, &external_file_name(pos)), bytes)
-                })
-                .collect(),
+            external: external.map(|(pos, bytes)| (self.path(pos.index()), bytes)).collect(),
+            gone: Vec::new(),
         }
     }
 }
@@ -231,6 +285,7 @@ impl Job {
 pub struct Output {
     bytes: Vec<u8>,
     external: Vec<(String, Vec<u8>)>,
+    gone: Vec<String>,
 }
 
 #[wasm_bindgen]
@@ -238,6 +293,11 @@ impl Output {
     /// Empty when no chunk is left. The game is fine with an empty file.
     pub fn bytes(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.bytes)
+    }
+
+    /// `.mcc` files that nothing needs any more.
+    pub fn gone(&self) -> Vec<String> {
+        self.gone.clone()
     }
 
     pub fn external_paths(&self) -> Vec<String> {

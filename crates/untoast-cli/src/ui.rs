@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 use std::io::{IsTerminal, Write, stderr};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -50,6 +51,37 @@ pub fn size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// `3 hours`: a rough length of time is all that matters.
+pub fn duration(seconds: u64) -> String {
+    let (n, unit) = match seconds {
+        0..5400 => (seconds.div_ceil(60), "minute"),
+        5400..129_600 => ((seconds + 1800) / 3600, "hour"),
+        _ => ((seconds + 43_200) / 86_400, "day"),
+    };
+    plural(n as usize, unit)
+}
+
+/// A path, ready to be pasted in a terminal.
+pub fn quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = text.chars().all(|c| c.is_alphanumeric() || "/\\._-:".contains(c));
+    match plain {
+        true => text,
+        false if cfg!(windows) => format!("\"{text}\""),
+        false => format!("'{}'", text.replace('\'', r"'\''")),
+    }
+}
+
+/// The first names of a list that may be very long.
+pub fn some(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut text = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > SHOWN {
+        text += &format!(" and {} more", count(names.len() - SHOWN));
+    }
+    text
 }
 
 /// The name of a world comes from its level.dat: it may hold anything, even codes
@@ -121,6 +153,9 @@ mod tests {
         assert_eq!(count(1_234_567), "1,234,567");
         assert_eq!(plural(1, "chunk"), "1 chunk");
         assert_eq!(plural(0, "chunk"), "0 chunks");
+        assert_eq!(duration(20), "1 minute");
+        assert_eq!(duration(3 * 3600 + 100), "3 hours");
+        assert_eq!(duration(400 * 86_400), "400 days");
         assert_eq!(size(0), "0 B");
         assert_eq!(size(2048), "2.0 KB");
         assert_eq!(size(1023 * 1024), "1.0 MB");

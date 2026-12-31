@@ -23,6 +23,13 @@ export function zip(files) {
 
   for (const { path, data, crc, size, method = 0, length = size, date = new Date() } of files) {
     const name = new TextEncoder().encode(path);
+    // Numbers too big for 32 bits go to an extra field, always in this order. Both
+    // sizes go together.
+    const huge = size > 0xfffffffe || length > 0xfffffffe;
+    const far = offset > 0xfffffffe;
+    const wide = (...numbers) =>
+      numbers.length ? pack([[2, 1], [2, 8 * numbers.length], ...numbers.map((n) => [8, n])]) : new Uint8Array(0);
+    const sizes = huge ? [size, length] : [];
     const day = ((date.getFullYear() - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
     const time = (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1);
     const common = [
@@ -31,12 +38,12 @@ export function zip(files) {
       [2, time],
       [2, day],
       [4, crc],
-      [4, length],
-      [4, size],
+      [4, huge ? 0xffffffff : length],
+      [4, huge ? 0xffffffff : size],
       [2, name.length],
     ];
-    const wide = offset > 0xfffffffe;
-    const extra = wide ? pack([[2, 1], [2, 8], [8, offset]]) : new Uint8Array(0);
+    const near = wide(...sizes);
+    const extra = wide(...sizes, ...(far ? [offset] : []));
     directory.push(
       pack([
         [4, 0x02014b50],
@@ -48,13 +55,14 @@ export function zip(files) {
         [2, 0],
         [2, 0],
         [4, 0],
-        [4, wide ? 0xffffffff : offset],
+        [4, far ? 0xffffffff : offset],
       ]),
       name,
       extra,
     );
-    offset += push(parts, pack([[4, 0x04034b50], [2, 45], ...common, [2, 0]]));
+    offset += push(parts, pack([[4, 0x04034b50], [2, 45], ...common, [2, near.length]]));
     offset += push(parts, name);
+    offset += push(parts, near);
     offset += push(parts, data);
   }
 

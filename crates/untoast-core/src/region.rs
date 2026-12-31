@@ -6,8 +6,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::{Facts, Kind};
-use crate::codec;
+use crate::codec::{self, Decoded};
 use crate::pos::{CHUNKS, ChunkPos, RegionPos};
+use crate::salvage;
 
 pub const SECTOR: usize = 4096;
 pub const HEADER: usize = 2 * SECTOR;
@@ -29,7 +30,7 @@ pub enum Fault {
     Blank,
     /// The chunk claims to be longer than the room it was given.
     TooLong,
-    /// A compression type nobody uses.
+    /// The compression type is wrong: the data itself is in another one.
     BadCompression { id: u8 },
     /// The `.mcc` file is gone.
     ExternalMissing,
@@ -58,7 +59,7 @@ impl fmt::Display for Fault {
             Self::PastEnd => f.write_str("its address points past the end of the file"),
             Self::Blank => f.write_str("its data is all zeros"),
             Self::TooLong => f.write_str("its length does not fit the space it was given"),
-            Self::BadCompression { id } => write!(f, "compression type {id} does not exist"),
+            Self::BadCompression { id } => write!(f, "its compression type, {id}, is wrong"),
             Self::ExternalMissing => f.write_str("its .mcc file is missing"),
             Self::Garbled => f.write_str("its compressed data is damaged"),
             Self::BadChecksum => f.write_str("its checksum is wrong"),
@@ -86,7 +87,7 @@ pub enum Look<'a> {
         stored: Stored<'a>,
         facts: Facts,
     },
-    /// Compressed by a mod in a way we cannot read. Left alone.
+    /// Compressed in a way we do not know, or too big for us. Left alone.
     Unknown {
         stored: Stored<'a>,
     },
@@ -102,6 +103,14 @@ pub struct Stray<'a> {
     pub sector: usize,
     pub stored: Stored<'a>,
     pub last_update: Option<i64>,
+}
+
+/// What lies outside the addresses that work.
+#[derive(Default)]
+pub struct Strays<'a> {
+    pub complete: Vec<Stray<'a>>,
+    /// Damaged chunks that still say where they belong, with their sector.
+    pub damaged: Vec<(ChunkPos, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -128,7 +137,10 @@ impl<'a> Region<'a> {
 
     /// The list of addresses is blank although chunks follow it.
     pub fn header_wiped(&self) -> bool {
-        self.bytes.len() > HEADER + 5 && self.bytes[..SECTOR].iter().all(|b| *b == 0)
+        // Emptying a chunk clears its address and dates it. The game does that when
+        // the last animal leaves, so there a blank list alone proves nothing.
+        let proof = if self.kind == Kind::Terrain { SECTOR } else { HEADER };
+        self.bytes.len() > HEADER + 5 && self.bytes[..proof].iter().all(|b| *b == 0)
     }
 
     fn word(&self, at: usize) -> u32 {
@@ -148,7 +160,8 @@ impl<'a> Region<'a> {
         }
         if count == 255 {
             // Forge and Spigot used this to mean "255 or more" before `.mcc` files.
-            count = count.max((self.word(sector * SECTOR) as usize).saturating_add(4).div_ceil(SECTOR));
+            let length = sector.checked_mul(SECTOR).map_or(0, |start| self.word(start) as usize);
+            count = count.max(length.saturating_add(4).div_ceil(SECTOR));
         }
         Some((sector, count))
     }
@@ -175,11 +188,10 @@ impl<'a> Region<'a> {
         if sector < 2 {
             return Err(Fault::PointsIntoHeader);
         }
-        let start = sector * SECTOR;
-        let Some(room) = self.bytes.get(start..).filter(|rest| rest.len() >= 5) else {
+        let Some(room) = self.room(sector) else {
             return Err(Fault::PastEnd);
         };
-        let length = self.word(start) as usize;
+        let length = u32::from_be_bytes(room[..4].try_into().expect("four bytes")) as usize;
         if length == 0 {
             return Err(Fault::Blank);
         }
@@ -188,12 +200,18 @@ impl<'a> Region<'a> {
             let data = external(pos).ok_or(Fault::ExternalMissing)?;
             return Ok(Stored { scheme: scheme & !EXTERNAL, data: Cow::Owned(data), external: true });
         }
-        if length.saturating_add(4) > count * SECTOR {
+        if length.saturating_add(4) > count.saturating_mul(SECTOR) {
             return Err(Fault::TooLong);
         }
         // The last chunk may lack its padding: that is harmless.
         let data = room.get(5..length + 4).ok_or(Fault::PastEnd)?;
         Ok(Stored { scheme, data: Cow::Borrowed(data), external: false })
+    }
+
+    /// Everything from a sector on, starting with a label of five bytes.
+    pub(crate) fn room(&self, sector: usize) -> Option<&'a [u8]> {
+        // Addresses reach further than 32 bits can count, as in a browser.
+        self.bytes.get(sector.checked_mul(SECTOR)?..).filter(|room| room.len() >= 5)
     }
 
     /// Reads one chunk through and through. `None` when the slot is empty.
@@ -202,61 +220,60 @@ impl<'a> Region<'a> {
             Ok(stored) => stored,
             Err(fault) => return Some(Look::Broken { fault }),
         };
-        if stored.scheme == codec::CUSTOM {
+        let Some(decoded) = codec::decode(stored.scheme, &stored.data).filter(|d| !d.too_big) else {
             return Some(Look::Unknown { stored });
-        }
-        Some(match self.judge(&stored, Some(self.pos.chunk(index))) {
-            Ok(facts) => Look::Fine { stored, facts },
+        };
+        Some(match self.judge(&decoded, Some(self.pos.chunk(index))) {
+            Ok(Some(facts)) => Look::Fine { stored, facts },
+            Ok(None) => Look::Unknown { stored },
             Err(fault) => Look::Broken { fault },
         })
     }
 
-    fn judge(&self, stored: &Stored, expected: Option<ChunkPos>) -> Result<Facts, Fault> {
-        let id = stored.scheme;
-        let decoded = codec::decode(id, &stored.data).ok_or(Fault::BadCompression { id })?;
+    /// `None` when the data is sound but does not look like any chunk we know: a
+    /// mod or a later version may well understand it.
+    fn judge(&self, decoded: &Decoded, expected: Option<ChunkPos>) -> Result<Option<Facts>, Fault> {
         let facts = match Facts::read(&decoded.data, self.kind) {
             Ok(facts) => facts,
             Err(_) if decoded.clean => return Err(Fault::NotAChunk),
             Err(_) => return Err(Fault::Garbled),
         };
-        match (facts.pos, expected) {
-            (Some(actual), Some(expected)) if actual != expected => Err(Fault::Misplaced { belongs: actual }),
-            (None, _) if self.kind != Kind::Poi => Err(Fault::NotAChunk),
-            _ if !facts.has_content => Err(Fault::NotAChunk),
-            _ if !decoded.clean => Err(Fault::BadChecksum),
-            _ => Ok(facts),
+        if let (Some(actual), Some(expected)) = (facts.pos, expected)
+            && actual != expected
+        {
+            return Err(Fault::Misplaced { belongs: actual });
+        }
+        let known = facts.has_content && (facts.pos.is_some() || self.kind == Kind::Poi);
+        match (decoded.clean, known) {
+            (true, _) => Ok(known.then_some(facts)),
+            (false, true) => Err(Fault::BadChecksum),
+            (false, false) => Err(Fault::Garbled),
         }
     }
 
-    /// Looks for complete chunks in every sector that `used` does not cover.
+    /// Looks for chunks in every sector that `used` does not cover.
     ///
     /// Region files are never compacted, so they keep old copies of chunks, and
     /// everything is still there when only the header is lost. Chunks from `poi`
     /// files do not say where they belong and cannot be found this way.
-    pub fn strays(&self, used: &[(usize, usize)], external: &External) -> Vec<Stray<'a>> {
+    pub fn strays(&self, used: &[(usize, usize)], external: &External) -> Strays<'a> {
         let sectors = self.bytes.len().div_ceil(SECTOR);
         let mut free = vec![true; sectors];
         for (start, count) in used {
             free[(*start).min(sectors)..start.saturating_add(*count).min(sectors)].fill(false);
         }
-        let mut found = Vec::new();
+        let mut found = Strays::default();
         let mut sector = 2;
         while sector < sectors {
-            let stray = if free[sector] { self.stray_at(sector, external) } else { None };
-            sector += match stray {
-                Some(stray) => {
-                    let sectors = stray.stored.sectors();
-                    found.push(stray);
-                    sectors
-                }
-                None => 1,
-            };
+            let next = if free[sector] { self.stray_at(sector, external, &mut found) } else { None };
+            sector += next.unwrap_or(1);
         }
         found
     }
 
-    fn stray_at(&self, sector: usize, external: &External) -> Option<Stray<'a>> {
-        let room = self.bytes.get(sector * SECTOR..)?;
+    /// Gives the number of sectors to skip when there was a complete chunk.
+    fn stray_at(&self, sector: usize, external: &External, found: &mut Strays<'a>) -> Option<usize> {
+        let room = self.room(sector)?;
         // Cheap test first: most free sectors hold the middle of something.
         let plausible = match *room.get(4)? {
             codec::GZIP => room.get(5..7)? == [0x1f, 0x8b],
@@ -272,10 +289,23 @@ impl<'a> Region<'a> {
             return None;
         }
         // The position does not matter: `.mcc` stubs are ruled out just above.
-        let stored = self.stored_at(sector, usize::MAX / SECTOR, ChunkPos::new(0, 0), external).ok()?;
-        let facts = self.judge(&stored, None).ok()?;
-        let pos = facts.pos.filter(|pos| pos.region() == self.pos)?;
-        Some(Stray { pos, sector, stored, last_update: facts.last_update })
+        let stored = self.stored_at(sector, usize::MAX / SECTOR, ChunkPos::new(0, 0), external).ok();
+        let data = stored.as_ref().map_or(&room[5..], |stored| &stored.data);
+        let decoded = codec::decode(room[4], data).filter(|decoded| !decoded.too_big)?;
+        match (stored, self.judge(&decoded, None)) {
+            (_, Ok(None)) => None,
+            (Some(stored), Ok(Some(facts))) => {
+                let pos = facts.pos.filter(|pos| pos.region() == self.pos)?;
+                let sectors = stored.sectors();
+                found.complete.push(Stray { pos, sector, stored, last_update: facts.last_update });
+                Some(sectors)
+            }
+            _ => {
+                let pos = salvage::position(&decoded.data).filter(|pos| pos.region() == self.pos)?;
+                found.damaged.push((pos, sector));
+                None
+            }
+        }
     }
 }
 

@@ -1,14 +1,18 @@
 //! Finds worlds on disk and lists what is in them.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use cap_std::fs::Dir;
-use untoast_core::chunk::Kind;
+use untoast_core::chunk::{Area, Kind};
+use untoast_core::nbt::NbtError;
 use untoast_core::pos::{RegionPos, external_file_name};
-use untoast_core::world::{self, Item, is_overworld};
+use untoast_core::world::{self, Item};
 use untoast_core::{ChunkPos, dat};
 
 use crate::disk;
@@ -44,6 +48,14 @@ pub struct World {
     pub size: u64,
     /// Links to region files, or to folders that may hold some. Not followed.
     pub links: Vec<String>,
+    /// New versions that a run did not have the time to put in place.
+    pub unfinished: Vec<String>,
+}
+
+/// A file that is there, but cannot be read or makes no sense.
+pub struct Unreadable {
+    pub path: String,
+    pub why: String,
 }
 
 impl World {
@@ -55,6 +67,7 @@ impl World {
             data: Vec::new(),
             size: 0,
             links: Vec::new(),
+            unfinished: Vec::new(),
         };
         world.walk("").with_context(|| format!("cannot read {}", world.root.path.display()))?;
         world.regions.sort_by_key(|file| std::cmp::Reverse(file.size));
@@ -95,6 +108,18 @@ impl World {
                 continue;
             }
             self.size += meta.len();
+            if disk::unfinished(&path).is_some() {
+                self.unfinished.push(path);
+                continue;
+            }
+            // The game writes a player to a new file, then swaps. Stopped between the
+            // two, only the old one is left.
+            if let Some(player) = path.strip_suffix("_old").filter(|path| disk::ordinary(path))
+                && world::classify(player) == Some(Item::Player)
+                && !self.exists(player)
+            {
+                self.players.push(player.to_owned());
+            }
             if !disk::ordinary(&path) {
                 continue;
             }
@@ -114,30 +139,82 @@ impl World {
         disk::read(&self.root.dir, path).with_context(|| format!("cannot read {path}"))
     }
 
+    /// Whether something has this name, be it out of reach.
+    pub fn exists(&self, path: &str) -> bool {
+        !matches!(self.root.dir.symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+    }
+
     pub fn level(&self) -> dat::Level {
-        ["level.dat", "level.dat_old"]
+        let nbt = |name| dat::read(&disk::read(&self.root.dir, name).ok()?).ok();
+        let mut level = ["level.dat", "level.dat_old"]
             .iter()
-            .filter_map(|name| disk::read(&self.root.dir, name).ok())
-            .filter_map(|bytes| dat::read(&bytes).ok())
+            .filter_map(|name| nbt(name))
             .find_map(|nbt| dat::Level::read(&nbt).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        level.seed = level.seed.or_else(|| dat::seed(&nbt(world::SEED)?).ok()?);
+        level
     }
 
     /// Reads the `.mcc` files that sit next to a region file.
-    pub fn external<'a>(&'a self, region: &'a RegionFile) -> impl Fn(ChunkPos) -> Option<Vec<u8>> + 'a {
-        move |pos| {
-            let path = world::region_path(&region.dimension, region.kind, &external_file_name(pos));
-            disk::read(&self.root.dir, &path).ok()
+    pub fn externals<'a>(&'a self, region: &'a RegionFile) -> Externals<'a> {
+        Externals { world: self, region, error: RefCell::new(None) }
+    }
+
+    pub fn forced_chunks(&self, dimension: &str) -> Result<Vec<ChunkPos>, Unreadable> {
+        self.gather(&world::forced_chunk_paths(dimension), dat::forced_chunks)
+    }
+
+    /// The structures that worlds from before 1.13 keep out of the chunks.
+    pub fn old_structures(&self, dimension: &str) -> Result<Vec<Area>, Unreadable> {
+        self.gather(&world::old_structure_paths(dimension), dat::old_structures)
+    }
+
+    /// Reads one thing in all these files. Those that do not exist are fine, but
+    /// the others count.
+    fn gather<T>(
+        &self,
+        paths: &[String],
+        read: fn(&[u8]) -> Result<Vec<T>, NbtError>,
+    ) -> Result<Vec<T>, Unreadable> {
+        let mut all = Vec::new();
+        for path in paths {
+            let failed = |why: String| Unreadable { path: path.clone(), why };
+            let bytes = match disk::read(&self.root.dir, path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(failed(e.to_string())),
+            };
+            let nbt = dat::read(&bytes).map_err(|fault| failed(fault.to_string()))?;
+            all.extend(read(&nbt).map_err(|e| failed(e.to_string()))?);
+        }
+        Ok(all)
+    }
+}
+
+/// The `.mcc` files of a region. One that is there but cannot be read is not a
+/// missing one: `error` remembers it.
+pub struct Externals<'a> {
+    world: &'a World,
+    region: &'a RegionFile,
+    error: RefCell<Option<String>>,
+}
+
+impl Externals<'_> {
+    pub fn get(&self, pos: ChunkPos) -> Option<Vec<u8>> {
+        let path = world::region_path(&self.region.dimension, self.region.kind, &external_file_name(pos));
+        match disk::read(&self.world.root.dir, &path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                if e.kind() != ErrorKind::NotFound {
+                    *self.error.borrow_mut() = Some(format!("{path}: {e}"));
+                }
+                None
+            }
         }
     }
 
-    pub fn forced_chunks(&self, dimension: &str) -> Vec<ChunkPos> {
-        world::forced_chunk_paths(dimension)
-            .iter()
-            .filter_map(|path| disk::read(&self.root.dir, path).ok())
-            .filter_map(|bytes| dat::read(&bytes).ok())
-            .flat_map(|nbt| dat::forced_chunks(&nbt).unwrap_or_default())
-            .collect()
+    pub fn error(&self) -> Option<String> {
+        self.error.borrow().clone()
     }
 }
 
@@ -149,19 +226,51 @@ pub struct BackupIndex {
 }
 
 impl BackupIndex {
-    pub fn open(path: &Path) -> Result<Self> {
+    /// Finds the copy of `of` in a backup. `alone` is false when the user gave a
+    /// folder with several worlds: `None` then means that the backup has others.
+    pub fn open(path: &Path, of: &World, alone: bool) -> Result<Option<Self>> {
         let mut worlds = find_worlds(path)?;
-        if worlds.len() > 1 {
-            bail!("{} holds several worlds, name one of them", path.display());
+        let name = |spot: &Spot| spot.path.canonicalize().ok()?.file_name().map(ToOwned::to_owned);
+        let several = worlds.len() > 1;
+        if several || !alone {
+            let wanted = name(&of.root);
+            worlds.retain(|spot| name(spot) == wanted);
+        }
+        if worlds.is_empty() {
+            return match (several, alone) {
+                (true, true) => bail!("{} holds several worlds, name one of them", path.display()),
+                (true, false) => Ok(None),
+                (false, _) => bail!(
+                    "{} is the backup of a single world. Name the world to repair, not the folder with all of them.",
+                    path.display()
+                ),
+            };
         }
         let world = World::open(worlds.remove(0))?;
+        // The same place in another world holds something else.
+        if let (Some(ours), Some(theirs)) = (of.level().seed, world.level().seed)
+            && ours != theirs
+        {
+            bail!(
+                "{} is a backup of another world: it was not made from the same seed as {}",
+                world.root.path.display(),
+                of.root.path.display()
+            );
+        }
+        if let Some(link) = world.links.first() {
+            bail!(
+                "{} is a link in the backup {}, and links are not followed. Give a backup without it.",
+                link,
+                world.root.path.display()
+            );
+        }
         let regions = world
             .regions
             .iter()
             .enumerate()
             .map(|(i, file)| ((world::dimension_name(&file.dimension), file.kind, file.pos), i))
             .collect();
-        Ok(Self { world, regions })
+        Ok(Some(Self { world, regions }))
     }
 
     pub fn region(&self, like: &RegionFile) -> Option<&RegionFile> {
@@ -170,15 +279,21 @@ impl BackupIndex {
     }
 
     /// The same `.dat` file. Players moved from `playerdata/` to `players/data/`.
-    pub fn dat(&self, path: &str) -> Option<Vec<u8>> {
-        let file = path.rsplit('/').next()?;
-        let twin = match world::classify(path) {
+    pub fn dat(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        let twins = match world::classify(path) {
             Some(Item::Player) => {
                 ["players/data/", "playerdata/"].map(|folder| format!("{folder}{file}")).to_vec()
             }
             _ => vec![path.to_owned()],
         };
-        twin.iter().find_map(|path| disk::read(&self.world.root.dir, path).ok())
+        for twin in twins {
+            match disk::read(&self.world.root.dir, &twin) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                other => return other.map(Some),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -231,36 +346,55 @@ pub struct Lock {
     _file: Option<File>,
 }
 
-impl Lock {
-    pub fn take(world: &Dir) -> Result<Self, InUse> {
-        // Absent in some copies, or on a read-only disk: nothing can be told.
-        let Ok(file) = disk::open(world, "session.lock", true) else {
-            return Ok(Self { _file: None });
-        };
-        if try_lock(&file) { Ok(Self { _file: Some(file) }) } else { Err(InUse) }
+#[derive(Debug)]
+pub enum Busy {
+    Open,
+    /// Nobody can tell.
+    Unsure(io::Error),
+}
+
+impl fmt::Display for Busy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("is open in Minecraft. Stop the server or leave the world first."),
+            Self::Unsure(e) => write!(
+                f,
+                "may be open in Minecraft: its session.lock cannot be read ({e}).\nRun untoast as the owner of the world, or stop the server and add --force."
+            ),
+        }
     }
 }
 
-#[derive(Debug)]
-pub struct InUse;
+impl Lock {
+    pub fn none() -> Self {
+        Self { _file: None }
+    }
+
+    pub fn take(world: &Dir) -> Result<Self, Busy> {
+        const NAME: &str = "session.lock";
+        let (file, write) = match disk::open(world, NAME, true) {
+            Ok(file) => (file, true),
+            // Some copies have none.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::none()),
+            // Not ours to write, but a lock can still be seen.
+            Err(_) => (disk::open(world, NAME, false).map_err(Busy::Unsure)?, false),
+        };
+        if try_lock(&file, write) { Ok(Self { _file: Some(file) }) } else { Err(Busy::Open) }
+    }
+}
 
 /// Java uses record locks on Unix, which `File::try_lock` would not see.
 #[cfg(unix)]
-fn try_lock(file: &File) -> bool {
+fn try_lock(file: &File, write: bool) -> bool {
     use rustix::fs::{FlockOperation, fcntl_lock};
     use rustix::io::Errno;
-    !matches!(fcntl_lock(file, FlockOperation::NonBlockingLockExclusive), Err(Errno::ACCESS | Errno::AGAIN))
+    let how =
+        if write { FlockOperation::NonBlockingLockExclusive } else { FlockOperation::NonBlockingLockShared };
+    !matches!(fcntl_lock(file, how), Err(Errno::ACCESS | Errno::AGAIN))
 }
 
 #[cfg(not(unix))]
-fn try_lock(file: &File) -> bool {
-    !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
-}
-
-/// Chunks around the world spawn, which must not move.
-pub fn spawn_chunks(level: &dat::Level, dimension: &str) -> Vec<ChunkPos> {
-    let Some(spawn) = level.spawn.filter(|_| is_overworld(dimension)) else {
-        return Vec::new();
-    };
-    (-3..=3).flat_map(|dz| (-3..=3).map(move |dx| ChunkPos::new(spawn.x + dx, spawn.z + dz))).collect()
+fn try_lock(file: &File, write: bool) -> bool {
+    let lock = if write { file.try_lock() } else { file.try_lock_shared() };
+    !matches!(lock, Err(std::fs::TryLockError::WouldBlock))
 }

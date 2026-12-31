@@ -572,6 +572,11 @@ summary {
   padding-left: 1.25rem;
 }
 
+#notes {
+  margin: 2rem 0 0;
+  padding-left: 1.25rem;
+}
+
 #details {
   margin-top: 2rem;
 }
@@ -607,11 +612,11 @@ tr:last-child td {
   border-bottom: 0;
 }
 
-td[data-state="whole"] {
+td:is([data-state="whole"], [data-state="older"]) {
   color: var(--good);
 }
 
-td[data-state="part"] {
+td:is([data-state="part"], [data-state="left"]) {
   color: var(--warn);
 }
 

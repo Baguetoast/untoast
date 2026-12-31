@@ -3,7 +3,7 @@
 use untoast_core::chunk::{Area, Kind};
 use untoast_core::region::Region;
 use untoast_core::repair::{self, diagnose};
-use untoast_core::slim::{self, Options, Plan, Summary, cared_for, plan, trim};
+use untoast_core::slim::{self, Doubt, Options, Plan, Summary, cared_for, plan, trim};
 use untoast_core::testkit::{self, Chunk, NO_EXTERNAL};
 use untoast_core::{ChunkPos, RegionPos};
 
@@ -80,6 +80,40 @@ fn a_structure_is_kept_whole_or_not_at_all() {
 }
 
 #[test]
+fn the_margin_does_not_cut_a_structure_either() {
+    // Nobody entered it, but the margin around the visited chunk reaches it. And it
+    // touches another one.
+    let bytes = region(&[(5, 5)], |c| match (c.pos.x, c.pos.z) {
+        (7, 5) => c.structure([7 * 16, 60, 5 * 16, 14 * 16, 90, 12 * 16]),
+        (14, 12) => c.structure([14 * 16, 60, 12 * 16, 16 * 16, 90, 12 * 16]),
+        (25, 25) => c.structure([25 * 16, 60, 25 * 16, 26 * 16, 90, 25 * 16]),
+        _ => c,
+    });
+    let plan = plan(&[summary(&bytes, ORIGIN)], &[], &options(2));
+    assert!((7..=14).all(|x| (5..=12).all(|z| !removed(&plan, x, z))));
+    assert!(!removed(&plan, 16, 12));
+    assert!(removed(&plan, 25, 25));
+    assert_eq!((plan.tally.margin, plan.tally.structures), (24, 64 - 3 + 2));
+}
+
+#[test]
+fn structures_from_old_worlds_count_too() {
+    let bytes = region(&[(9, 4)], |c| c);
+    let village = Area { min: ChunkPos::new(4, 4), max: ChunkPos::new(9, 5) };
+    let options = Options { structures: vec![village], ..options(0) };
+    assert_eq!(plan(&[summary(&bytes, ORIGIN)], &[], &options).tally.structures, 11);
+}
+
+#[test]
+fn some_dimensions_are_better_left_alone() {
+    let visited = [summary(&region(&[(1, 1)], |c| c), ORIGIN)];
+    let not = [summary(&region(&[], |c| c), ORIGIN)];
+    assert_eq!(Doubt::about("", &visited), None);
+    assert_eq!(Doubt::about("DIM1", &not), Some(Doubt::Unvisited));
+    assert_eq!(Doubt::about("dimensions/ae2/spatial_storage", &visited), Some(Doubt::Modded));
+}
+
+#[test]
 fn a_garbled_structure_box_cannot_keep_the_whole_world() {
     let bytes =
         region(&[(0, 0)], |c| if c.pos.x == 0 { c.structure([i32::MIN, 0, 0, i32::MAX, 0, 9]) } else { c });
@@ -136,6 +170,13 @@ fn entities_leave_with_their_chunk_but_pets_keep_theirs() {
     let diagnosis = diagnose(entities, NO_EXTERNAL, &[], repair::Options::default());
     let pets = cared_for(&diagnosis, ORIGIN);
     assert_eq!(pets, [pet]);
+
+    // One damaged animal, and nobody knows what else was there.
+    let mut damaged = bytes.clone();
+    damaged[2 * 4096 + 20..2 * 4096 + 40].fill(0);
+    let damaged = Region::new(&damaged, ORIGIN, Kind::Entities);
+    let diagnosis = diagnose(damaged, NO_EXTERNAL, &[], repair::Options::default());
+    assert_eq!(cared_for(&diagnosis, ORIGIN).len(), 1024);
 
     let plan = plan(&[summary(&region(&[], |c| c), ORIGIN)], &pets, &options(0));
     assert!(!removed(&plan, 8, 8));

@@ -164,10 +164,12 @@
                 <label><input type="checkbox" name="slim" /> Make it smaller</label>
               </legend>
               <p id="gain"></p>
+              <p id="spared" class="small"></p>
               <div id="slim-options" hidden>
                 <p class="small">
                   Removed chunks are generated again if someone goes there. Pets with a name, force-loaded chunks and
-                  structures you visited stay.
+                  structures you visited stay. Do not do this to a map made in an editor such as WorldPainter: the game
+                  cannot make it again.
                 </p>
                 <label class="line">Untouched chunks to keep around <input type="number" name="margin" min="0" max="32" value="2" /></label>
                 <label class="line">Also remove chunks visited for less than, in seconds <input type="number" name="seconds" min="0" value="0" /></label>
@@ -206,6 +208,8 @@
             </div>
           </form>
         </div>
+
+        <ul id="notes" class="small" hidden></ul>
 
         <details id="details" open>
           <summary>Every damaged chunk</summary>

@@ -26,7 +26,7 @@ async function written(region, work) {
     const output = work(looked);
     if (!output) return null;
     const big = output.external_paths().map((path, i) => zippable(path, output.external_bytes(i)));
-    return [zippable(region.path, output.bytes()), ...big];
+    return { files: [zippable(region.path, output.bytes()), ...big], gone: output.gone() };
   } finally {
     looked.free();
   }
@@ -35,8 +35,14 @@ async function written(region, work) {
 const tasks = {
   classify: ({ paths }) => JSON.parse(engine.classify(paths)),
   level: async ({ file }) => JSON.parse(engine.level(await read(file))),
+  seed: async ({ file }) => engine.seed(await read(file)),
+  spawn: async ({ file, dimension }) => JSON.parse(engine.spawn_chunks(await read(file), dimension)),
   forced: async ({ file }) => JSON.parse(engine.forced_chunks(await read(file))),
-  forcedPaths: ({ dimension }) => engine.forced_chunk_paths(dimension),
+  structures: async ({ file }) => JSON.parse(engine.old_structures(await read(file))),
+  /** The files that say what a slim must keep in a dimension. */
+  lists: ({ dimension }) => ({ forced: engine.forced_chunk_paths(dimension), structures: engine.old_structure_paths(dimension) }),
+  seedPath: () => engine.seed_path(),
+  doubt: ({ dimension, summaries }) => JSON.parse(engine.doubt(dimension, JSON.stringify(summaries))),
   dat: async ({ file, strict }) => engine.dat_fault(await read(file), strict),
   plan: ({ summaries, chunks, options }) =>
     JSON.parse(engine.plan(JSON.stringify(summaries), JSON.stringify(chunks), JSON.stringify(options))),
@@ -50,7 +56,7 @@ const tasks = {
     }
   },
 
-  /** The files to write, the region file first. Nothing when it is fine as it is. */
+  /** The files to write, the region file first, and those to drop. Nothing when it is fine as it is. */
   repair: async ({ region, options }) => written(region, (job) => job.repair(JSON.stringify(options))),
   trim: async ({ region, remove }) => written(region, (job) => job.trim(JSON.stringify(remove))),
 

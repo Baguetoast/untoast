@@ -1,19 +1,24 @@
 //! Changes files so that everything can be put back.
 //!
-//! Originals are moved, not copied, to a folder next to the world. A journal is
-//! written before each step, so an interrupted run can be undone too.
+//! The original first gets a second name in a folder next to the world, then the
+//! new version takes its place in one go: whenever the run stops, each file of the
+//! world is there, old or new. A journal is written before each step, so an
+//! interrupted run can be undone too.
 
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anstream::eprintln;
+use anyhow::{Context, Error, Result, anyhow, bail};
 use cap_std::fs::{Dir, OpenOptions};
 
 use crate::disk;
 use crate::files::Spot;
+use crate::ui::{plural, quote};
 
 const JOURNAL: &str = "journal.txt";
 const FILES: &str = "files";
@@ -26,6 +31,7 @@ pub struct Changes {
     /// Created with the first change, so that a healthy world gets no folder.
     vault: OnceLock<Vault>,
     creating: Mutex<()>,
+    written: AtomicUsize,
 }
 
 struct Vault {
@@ -38,7 +44,32 @@ impl Changes {
     /// `keep` is false when the user has a backup and wants the room.
     pub fn begin(world: &Spot, keep: bool) -> Result<Self> {
         let world = Spot { path: plain(world.path.canonicalize()?), dir: world.dir.try_clone()? };
-        Ok(Self { world, keep, vault: OnceLock::new(), creating: Mutex::new(()) })
+        Ok(Self {
+            world,
+            keep,
+            vault: OnceLock::new(),
+            creating: Mutex::new(()),
+            written: AtomicUsize::new(0),
+        })
+    }
+
+    /// How many times a file was written or deleted.
+    pub fn written(&self) -> usize {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// Adds to an error what had been done before it.
+    pub fn explain(&self, error: Error) -> Error {
+        match (self.undo_folder(), self.written()) {
+            (Some(undo), _) => anyhow!(
+                "{error:#}\nSome files were changed before that. To go back: untoast undo {}",
+                quote(undo)
+            ),
+            (None, 0) => error,
+            (None, count) => {
+                anyhow!("{error:#}\n{} changed before that, without an undo folder.", plural(count, "file"))
+            }
+        }
     }
 
     pub fn undo_folder(&self) -> Option<&Path> {
@@ -51,7 +82,10 @@ impl Changes {
         }
         let _one_at_a_time = self.creating.lock().expect("no thread panics while creating");
         if self.vault.get().is_none() {
-            let _ = self.vault.set(Vault::create(&self.world)?);
+            let vault = Vault::create(&self.world)?;
+            // Said at once: a run that is stopped cannot say it at the end.
+            eprintln!("Keeping the original files in {}", vault.path.display());
+            let _ = self.vault.set(vault);
         }
         Ok(self.vault.get())
     }
@@ -86,16 +120,24 @@ impl Changes {
                 vault.note(if old.is_some() { "changed" } else { "created" }, path)?;
                 if old.is_some() {
                     disk::create_folders(&vault.files, path, &owner)?;
-                    disk::move_file(world, path, &vault.files)?;
+                    disk::keep(world, path, &vault.files)?;
                 }
             }
         }
         match bytes {
             Some(_) => disk::commit(world, path)?,
-            None if world.exists(path) => world.remove_file(path)?,
+            None if old.is_some() => world.remove_file(path)?,
             None => {}
         }
+        self.written.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Removes the new version of a file that an interrupted run did not finish.
+    pub fn sweep(&self, unfinished: &[String]) {
+        for path in unfinished.iter().filter_map(|path| disk::unfinished(path)) {
+            let _ = disk::clear(&self.world.dir, path);
+        }
     }
 }
 
@@ -326,6 +368,26 @@ mod tests {
         assert_eq!(fs::read(world.path.join(B)).unwrap(), b"two");
         assert!(!world.path.join(C).exists());
         assert!(!vault.exists());
+    }
+
+    #[test]
+    fn no_file_is_ever_missing() {
+        // Stopped between any two steps, the world still has the old version.
+        let (_dir, world) = world(&[(A, "one")]);
+        let like = world.dir.symlink_metadata(A).unwrap();
+        disk::prepare(&world.dir, A, b"new", &like).unwrap();
+        let vault = Vault::create(&world).unwrap();
+        vault.note("changed", A).unwrap();
+        disk::create_folders(&vault.files, A, &like).unwrap();
+        disk::keep(&world.dir, A, &vault.files).unwrap();
+        assert_eq!(fs::read(world.path.join(A)).unwrap(), b"one");
+        let path = vault.path.clone();
+        drop(vault);
+
+        Undo::open(&path).unwrap().go().unwrap();
+        assert_eq!(fs::read(world.path.join(A)).unwrap(), b"one");
+        assert_eq!(fs::read_dir(world.path.join("region")).unwrap().count(), 1, "nothing is left over");
+        assert!(!path.exists());
     }
 
     #[test]

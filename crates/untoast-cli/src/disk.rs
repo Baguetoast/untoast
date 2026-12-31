@@ -2,7 +2,8 @@
 //!
 //! A host may run untoast as root on a world that a stranger sent, and that the
 //! stranger can still change meanwhile. So a world is held open as a `Dir`: every
-//! path is looked up from there, and no link can lead out of it.
+//! path is looked up from there, no link can lead out of it, and none is followed
+//! inside either.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
@@ -31,8 +32,15 @@ pub fn parent(dir: &Dir) -> io::Result<Dir> {
     dir.open_parent_dir(ambient_authority())
 }
 
-/// Opens an existing file for real: not a pipe, which would never end.
+/// Opens an existing file for real: not a pipe, which would never end, and not
+/// something that a link leads to.
 pub fn open(dir: &Dir, path: &str, write: bool) -> io::Result<File> {
+    let steps = path.match_indices('/').map(|(end, _)| end).chain([path.len()]);
+    for end in steps {
+        if dir.symlink_metadata(&path[..end])?.is_symlink() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "it is behind a link"));
+        }
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(write);
     #[cfg(unix)]
@@ -62,15 +70,24 @@ fn fresh(path: &str) -> String {
     format!("{path}.untoast-tmp")
 }
 
+/// The file that `path` would have replaced, if a run had not been stopped.
+pub fn unfinished(path: &str) -> Option<&str> {
+    path.strip_suffix(".untoast-tmp").filter(|path| ordinary(path))
+}
+
 /// Writes the new version next to a file; `commit` then puts it in place. A power
 /// cut leaves the old one or the new one. `like` gives the owner, and the mode
 /// when it is a file.
 pub fn prepare(dir: &Dir, path: &str, bytes: &[u8], like: &Metadata) -> io::Result<()> {
     clear(dir, path)?;
     let mut file = dir.open_with(fresh(path), OpenOptions::new().write(true).create_new(true))?.into_std();
-    file.write_all(bytes)?;
-    same_owner(&file, like)?;
-    file.sync_all()
+    let written = file.write_all(bytes).and_then(|()| same_owner(&file, like)).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // The disk is full: do not make it worse.
+        drop(file);
+        let _ = clear(dir, path);
+    }
+    written
 }
 
 pub fn commit(dir: &Dir, path: &str) -> io::Result<()> {
@@ -96,6 +113,17 @@ pub fn create_folders(dir: &Dir, path: &str, like: &Metadata) -> io::Result<()> 
         }
     }
     Ok(())
+}
+
+/// Keeps a file at the same place under another folder, without taking it away:
+/// at no moment is the world without it.
+pub fn keep(from: &Dir, path: &str, to: &Dir) -> io::Result<()> {
+    // A second name for the same data costs nothing. Some disks cannot do that.
+    if from.hard_link(path, to, path).is_ok() {
+        return Ok(());
+    }
+    prepare(to, path, &read(from, path)?, &from.symlink_metadata(path)?)?;
+    commit(to, path)
 }
 
 /// Moves a file to the same place under another folder.
@@ -192,7 +220,13 @@ mod tests {
         fs::write(outside.join("r.0.0.mca"), "theirs").unwrap();
         symlink(&outside, root.join("region")).unwrap();
         symlink("../outside/r.0.0.mca", root.join("level.dat")).unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/chunks.dat"), "mine").unwrap();
+        symlink("real", root.join("data")).unwrap();
         let dir = folder(&root).unwrap();
+        assert!(read(&dir, "data/chunks.dat").is_err(), "not even inside the world");
+        assert_eq!(read(&dir, "data/missing.dat").unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(read(&dir, "missing/chunks.dat").unwrap_err().kind(), ErrorKind::NotFound);
         let like = dir.dir_metadata().unwrap();
         assert!(read(&dir, "region/r.0.0.mca").is_err());
         assert!(read(&dir, "level.dat").is_err());

@@ -21,6 +21,22 @@ fn repair(bytes: &[u8]) -> Vec<u8> {
     look(bytes).repair().expect("something to repair").bytes
 }
 
+fn with_backups(bytes: &[u8], kind: Kind, backups: &[&[u8]]) -> (Report, Option<Vec<u8>>) {
+    let backups: Vec<_> = backups
+        .iter()
+        .map(|bytes| Backup { region: Region::new(bytes, ORIGIN, kind), external: NO_EXTERNAL })
+        .collect();
+    let diagnosis = diagnose(Region::new(bytes, ORIGIN, kind), NO_EXTERNAL, &backups, Options::default());
+    (diagnosis.report.clone(), diagnosis.repair().map(|built| built.bytes))
+}
+
+fn partial(remedy: &Remedy) -> (usize, usize, bool) {
+    match remedy {
+        Remedy::Partial { kept, out_of, whole } => (*kept, *out_of, *whole),
+        other => panic!("{other:?}"),
+    }
+}
+
 fn chunks(n: i32) -> Vec<Chunk> {
     (0..n).map(|i| Chunk::new(i % 32, i / 32).inhabited(50)).collect()
 }
@@ -142,10 +158,8 @@ fn half_a_chunk_is_better_than_none() {
         let found = report(&bytes);
         assert_eq!(found.healthy, 2);
         assert_eq!(found.problems[0].fault, Some(Fault::Garbled));
-        let Remedy::Partial { kept, out_of } = found.problems[0].remedy else {
-            panic!("version {version}: {:?}", found.problems[0]);
-        };
-        assert_eq!(out_of, 24);
+        let (kept, out_of, whole) = partial(&found.problems[0].remedy);
+        assert_eq!((out_of, whole), (24, false));
         assert!((8..20).contains(&kept), "version {version}: kept {kept}");
 
         let fixed = repair(&bytes);
@@ -179,7 +193,7 @@ fn without_salvage_a_garbled_chunk_is_lost() {
 }
 
 #[test]
-fn a_blank_chunk_is_taken_from_the_first_backup_that_has_it() {
+fn a_blank_chunk_is_taken_from_a_backup_that_has_it() {
     let original = testkit::terrain(&chunks(3));
     let mut bytes = original.clone();
     let start = offset(&bytes, 1);
@@ -261,7 +275,7 @@ fn a_wrong_checksum_costs_nothing_that_can_be_read() {
     bytes[last] ^= 0xff;
     let found = report(&bytes);
     assert_eq!(found.problems[0].fault, Some(Fault::BadChecksum));
-    assert_eq!(found.problems[0].remedy, Remedy::Partial { kept: 24, out_of: 24 });
+    assert_eq!(found.problems[0].remedy, Remedy::Partial { kept: 24, out_of: 24, whole: true });
     let fixed = repair(&bytes);
     assert_eq!(report(&fixed).healthy, 2);
     assert!(content(&fixed, 1).len() > content(&original, 1).len() - 100);
@@ -334,6 +348,272 @@ fn chunks_compressed_by_a_mod_are_left_alone() {
     assert_eq!(compressed(&fixed, 0), [codec::CUSTOM, 1, 2, 3]);
 }
 
+#[test]
+fn a_renamed_file_is_recognised_whatever_else_happened_to_it() {
+    // Copied over from another region, then one chunk saved in its new place.
+    let there = RegionPos::new(5, 5);
+    let mut bytes = testkit::terrain(&chunks(12));
+    let new = Chunk::new(5 * 32 + 20, 5 * 32);
+    let added = testkit::file(there, [(new.pos, new.stored())]);
+    let sector = (bytes.len() / SECTOR) as u32;
+    let count = u32::from(added[20 * 4 + 3]);
+    bytes[20 * 4..][..4].copy_from_slice(&(sector << 8 | count).to_be_bytes());
+    bytes.extend_from_slice(&added[2 * SECTOR..]);
+    let diagnosis = diagnose(Region::new(&bytes, there, Kind::Terrain), NO_EXTERNAL, &[], Options::default());
+    assert_eq!(diagnosis.report.fault, Some(FileFault::Renamed { from: ORIGIN }));
+    assert_eq!((diagnosis.report.healthy, diagnosis.report.is_damaged()), (1, false));
+    assert!(diagnosis.repair().is_none());
+
+    // Damage in such a file is told, and left alone.
+    let start = offset(&bytes, 3);
+    bytes[start..start + 4000].fill(0);
+    let diagnosis = diagnose(Region::new(&bytes, there, Kind::Terrain), NO_EXTERNAL, &[], Options::default());
+    assert_eq!(diagnosis.report.problems.len(), 1);
+    assert_eq!(diagnosis.report.problems[0].remedy, Remedy::Left);
+    assert!(diagnosis.report.stays && diagnosis.repair().is_none());
+}
+
+#[test]
+fn a_chunk_from_elsewhere_is_left_where_it_is() {
+    // A tool pasted two chunks of another region here, among ten healthy ones.
+    let mut bytes = testkit::terrain(&chunks(10));
+    for x in [20, 21] {
+        let other = testkit::terrain(&[Chunk::new(9 * 32 + x, 0)]);
+        let sector = (bytes.len() / SECTOR) as u32;
+        let count = u32::from(other[x as usize * 4 + 3]);
+        bytes[x as usize * 4..][..4].copy_from_slice(&(sector << 8 | count).to_be_bytes());
+        bytes.extend_from_slice(&other[2 * SECTOR..]);
+    }
+    let found = report(&bytes);
+    assert_eq!(found.healthy, 10);
+    assert!(found.stays && found.problems.iter().all(|p| p.remedy == Remedy::Left), "{found:?}");
+    assert!(look(&bytes).repair().is_none(), "nothing to change");
+
+    // And it survives the repair of a neighbour.
+    let start = offset(&bytes, 4);
+    bytes[start..start + 4000].fill(0);
+    let fixed = repair(&bytes);
+    assert_eq!(content(&fixed, 20), content(&bytes, 20));
+    assert_eq!(content(&fixed, 21), content(&bytes, 21));
+}
+
+#[test]
+fn a_chunk_goes_back_to_its_own_place() {
+    // Its address moved to an empty slot of the same file.
+    let original = testkit::terrain(&chunks(10));
+    let mut bytes = original.clone();
+    bytes.copy_within(4 * 4..5 * 4, 500 * 4);
+    bytes[4 * 4..5 * 4].fill(0);
+    let found = report(&bytes);
+    assert_eq!((found.problems.len(), &found.problems[0].remedy), (1, &Remedy::Moved));
+    assert!(found.unlisted.is_empty() && !found.stays);
+    let fixed = repair(&bytes);
+    assert_eq!(report(&fixed).healthy, 10);
+    assert!((0..10).all(|index| compressed(&fixed, index) == compressed(&original, index)));
+}
+
+#[test]
+fn chunks_that_took_the_place_of_one_another_all_go_back() {
+    // 4 is where 5 should be, 5 where 500 should be, and nothing is left at 4.
+    let all = [&chunks(6)[..], &[Chunk::new(20, 15)]].concat();
+    let original = testkit::terrain(&all);
+    let mut bytes = original.clone();
+    let slot = |index: usize| index * 4..index * 4 + 4;
+    bytes.copy_within(slot(5), 4 * 4);
+    bytes.copy_within(slot(500), 5 * 4);
+    bytes[slot(500)].fill(0);
+    let fixed = repair(&bytes);
+    assert_eq!(compressed(&fixed, 5), compressed(&original, 5));
+    assert_eq!(compressed(&fixed, 500), compressed(&original, 500));
+    assert_eq!(compressed(&fixed, 4), compressed(&original, 4), "it was still in the file");
+    assert_eq!(report(&fixed).healthy, 7);
+}
+
+#[test]
+fn an_old_copy_never_replaces_a_complete_chunk() {
+    let new = Chunk::new(0, 0).updated(90_000);
+    let old = testkit::terrain(&[Chunk { sections: 3, ..Chunk::new(0, 0).updated(18_000) }]);
+    let mut bytes = testkit::terrain(std::slice::from_ref(&new));
+    let end = 2 * SECTOR + 4 + compressed(&bytes, 0).len();
+    bytes.extend_from_slice(&old[2 * SECTOR..]);
+
+    // Its length is wrong, or its checksum: all of it can still be read.
+    let mut length = bytes.clone();
+    length[2 * SECTOR + 1] = 0x7f;
+    let mut checksum = bytes.clone();
+    checksum[end - 1] ^= 0xff;
+    for (damaged, remedy) in
+        [(length, Remedy::Found), (checksum, Remedy::Partial { kept: 24, out_of: 24, whole: true })]
+    {
+        let (found, fixed) = with_backups(&damaged, Kind::Terrain, &[&old]);
+        assert_eq!(found.problems[0].remedy, remedy);
+        assert_eq!(found.problems[0].older, None);
+        let facts = Facts::read(&content(&fixed.unwrap(), 0), Kind::Terrain).unwrap();
+        assert_eq!(facts.last_update, Some(90_000));
+    }
+
+    // Half of it is gone: the old copy is worth more, and its age is told.
+    let mut half = bytes.clone();
+    half[2 * SECTOR + 3000..end].fill(0xff);
+    let found = report(&half);
+    assert_eq!(found.problems[0].remedy, Remedy::Earlier);
+    assert_eq!(found.problems[0].older, Some((90_000 - 18_000) / 20));
+}
+
+#[test]
+fn the_most_recent_backup_wins_whatever_their_order() {
+    let dated =
+        |bytes: &mut Vec<u8>, seconds: u32| bytes[SECTOR..][..4].copy_from_slice(&seconds.to_be_bytes());
+    let mut now = testkit::terrain(&[Chunk::new(0, 0).updated(5000)]);
+    let old = testkit::terrain(&[Chunk::new(0, 0).updated(1000)]);
+    let recent = testkit::terrain(&[Chunk::new(0, 0).updated(4000)]);
+    now[2 * SECTOR..].fill(0);
+    for (backups, number) in [([&old[..], &recent[..]], 1), ([&recent[..], &old[..]], 0)] {
+        let (found, fixed) = with_backups(&now, Kind::Terrain, &backups);
+        assert_eq!(found.problems[0].remedy, Remedy::Backup { number });
+        assert_eq!(content(&fixed.unwrap(), 0), content(&recent, 0));
+    }
+
+    // Animals do not say when they were saved, but the file does.
+    let cow = |name| {
+        testkit::file(ORIGIN, [(ChunkPos::new(0, 0), testkit::entities(ChunkPos::new(0, 0), Some(name)))])
+    };
+    let (mut now, mut old, mut recent) = (cow("now"), cow("old"), cow("recent"));
+    dated(&mut now, 1_790_000_000);
+    dated(&mut old, 1_760_000_000);
+    dated(&mut recent, 1_789_999_000);
+    now[2 * SECTOR..].fill(0);
+    // An undated copy left in the file could be older still.
+    now.extend_from_slice(&cow("forgotten")[2 * SECTOR..]);
+    for (backups, number) in [([&old[..], &recent[..]], 1), ([&recent[..], &old[..]], 0)] {
+        let (found, _) = with_backups(&now, Kind::Entities, &backups);
+        assert_eq!(found.problems[0].remedy, Remedy::Backup { number });
+        assert_eq!(found.problems[0].older, Some(1000));
+    }
+}
+
+#[test]
+fn an_unknown_compression_is_not_damage() {
+    let all: Vec<_> = (0..6)
+        .map(|x| {
+            (ChunkPos::new(x, 0), Stored { scheme: 5, data: vec![x as u8; 9000].into(), external: false })
+        })
+        .collect();
+    let mut bytes = testkit::file(ORIGIN, all.clone());
+    assert_eq!((report(&bytes).unknown, report(&bytes).is_damaged()), (6, false));
+    let start = offset(&bytes, 2);
+    bytes[start..start + 4].fill(0);
+    let fixed = repair(&bytes);
+    assert_eq!(report(&fixed).unknown, 5);
+    assert_eq!(compressed(&fixed, 5), compressed(&bytes, 5));
+}
+
+#[test]
+fn what_is_sound_but_not_understood_stays() {
+    // What a later version could write: complete, but without anything we know.
+    let mut w = untoast_core::nbt::Writer::root();
+    w.int("DataVersion", 9999);
+    w.string("everything", "is new");
+    let data = codec::deflate(&w.finish());
+    let stored = Stored { scheme: codec::ZLIB, data: data.into(), external: false };
+    let bytes = testkit::file(ORIGIN, [(ChunkPos::new(0, 0), stored)]);
+    assert_eq!((report(&bytes).unknown, report(&bytes).is_damaged()), (1, false));
+}
+
+#[test]
+fn a_chunk_too_big_to_look_at_is_left_alone() {
+    let mut w = untoast_core::nbt::Writer::root();
+    w.long_array("sections", &vec![0; 9 << 20]);
+    let data = codec::deflate(&w.finish());
+    let big = Stored { scheme: codec::ZLIB, data: data.into(), external: false };
+    let mut bytes =
+        testkit::file(ORIGIN, [(ChunkPos::new(0, 0), big), (ChunkPos::new(1, 0), Chunk::new(1, 0).stored())]);
+    assert_eq!((report(&bytes).unknown, report(&bytes).is_damaged()), (1, false));
+    let start = offset(&bytes, 1);
+    bytes[start..].fill(0);
+    assert_eq!(compressed(&repair(&bytes), 0), compressed(&bytes, 0));
+}
+
+#[test]
+fn a_blank_file_comes_back_from_the_backup_or_stays() {
+    let original = testkit::terrain(&chunks(40));
+    let zeros = vec![0; original.len()];
+    for (bytes, fault) in [(&zeros[..], FileFault::HeaderWiped), (&[][..], FileFault::Emptied)] {
+        let (found, fixed) = with_backups(bytes, Kind::Terrain, &[&original]);
+        assert_eq!((found.fault, found.problems.len(), found.stays), (Some(fault), 40, false));
+        let fixed = fixed.unwrap();
+        assert!((0..40).all(|index| compressed(&fixed, index) == compressed(&original, index)));
+    }
+    let (found, fixed) = with_backups(&zeros, Kind::Terrain, &[]);
+    assert!(found.is_damaged() && found.stays && fixed.is_none(), "nobody knows what was there");
+    assert!(!report(&[]).is_damaged(), "the game creates such files");
+    let cut = report(&original[..5000]);
+    assert!(cut.is_damaged() && cut.stays && look(&original[..5000]).repair().is_none());
+}
+
+#[test]
+fn no_chunk_vanishes_with_the_header() {
+    let original = testkit::terrain(&chunks(40));
+    let mut bytes = original.clone();
+    bytes[..SECTOR].fill(0);
+    let (start, end) = (offset(&original, 7), offset(&original, 8));
+
+    // Damaged too, but part of it can be read.
+    let mut half = bytes.clone();
+    half[(start + end) / 2..end].fill(0xff);
+    let found = report(&half);
+    assert_eq!(found.problems.len(), 40);
+    let (kept, _, whole) = partial(&found.problems[7].remedy);
+    assert!(kept > 4 && !whole);
+
+    // Nothing of it is left, but the header still says when it was saved.
+    bytes[start..end].fill(0);
+    let found = report(&bytes);
+    assert_eq!((found.problems.len(), &found.problems[7].remedy), (40, &Remedy::Lost));
+    let (found, fixed) = with_backups(&bytes, Kind::Terrain, &[&original]);
+    assert_eq!(found.problems[7].remedy, Remedy::Backup { number: 0 });
+    assert_eq!(report(&fixed.unwrap()).healthy, 40);
+}
+
+#[test]
+fn whole_means_down_to_the_last_chest() {
+    // Every section is before the damage, the chests are after it.
+    for version in [2230, 4774] {
+        let chunk = Chunk::new(0, 0).version(version);
+        let nbt = chunk.nbt();
+        let chests = nbt.windows(15).position(|w| w == b"minecraft:chest").unwrap();
+        let stored =
+            Stored { scheme: codec::ZLIB, data: codec::deflate(&nbt[..chests]).into(), external: false };
+        let bytes = testkit::file(ORIGIN, [(chunk.pos, stored)]);
+        assert_eq!(partial(&report(&bytes).problems[0].remedy), (24, 24, false), "version {version}");
+    }
+}
+
+#[test]
+fn an_uncompressed_chunk_is_found_again() {
+    let original = testkit::terrain(&[Chunk::new(0, 0).scheme(codec::NONE), Chunk::new(1, 0)]);
+    let mut bytes = original.clone();
+    bytes[2 * SECTOR + 1] = 0x7f;
+    assert_eq!(report(&bytes).problems[0].remedy, Remedy::Found);
+    assert_eq!(content(&repair(&bytes), 0), content(&original, 0));
+}
+
+#[test]
+fn animals_that_left_do_not_come_back() {
+    // The game empties the only chunk of the file: no address, but a date.
+    let pos = ChunkPos::new(3, 0);
+    let mut bytes = testkit::file(ORIGIN, [(pos, testkit::entities(pos, Some("Rex")))]);
+    bytes[..SECTOR].fill(0);
+    let (found, fixed) = with_backups(&bytes, Kind::Entities, &[]);
+    assert!(!found.is_damaged() && fixed.is_none());
+    assert_eq!(found.unlisted, [pos], "still told");
+
+    // A whole header of zeros is damage for sure.
+    bytes[..2 * SECTOR].fill(0);
+    let (found, _) = with_backups(&bytes, Kind::Entities, &[]);
+    assert_eq!((found.fault, found.problems.len()), (Some(FileFault::HeaderWiped), 1));
+}
+
 /// A small generator, so that a failure can be replayed from its seed.
 struct Dice(u64);
 
@@ -379,7 +659,7 @@ fn random_damage_never_costs_a_healthy_chunk() {
         let fixed = diagnosis.repair().map_or_else(|| bytes.clone(), |built| built.bytes);
 
         let after = report(&fixed);
-        assert!(!after.is_damaged() || fixed.is_empty(), "seed {seed}: still damaged: {:?}", after.problems);
+        assert!(!after.is_damaged() || header_cut, "seed {seed}: still damaged: {:?}", after.problems);
         for (index, start, end) in &extents {
             let untouched = hits.iter().all(|(a, b)| b <= start || a >= end);
             if untouched && !header_cut {

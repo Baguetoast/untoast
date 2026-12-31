@@ -11,8 +11,8 @@ pub const LZ4: u8 = 4;
 /// A mod or a server brings its own compression. Not ours to judge.
 pub const CUSTOM: u8 = 127;
 
-/// Nothing Minecraft writes comes close. Stops decompression bombs.
-const MAX_OUTPUT: usize = 128 << 20;
+/// Far above what Minecraft writes. Stops decompression bombs.
+const MAX_OUTPUT: usize = 64 << 20;
 
 /// What came out of the decompressor.
 pub struct Decoded {
@@ -20,6 +20,15 @@ pub struct Decoded {
     /// False when the stream was cut, garbled, or failed its checksum. `data`
     /// then holds whatever came out before that.
     pub clean: bool,
+    /// We gave up because of its size. Says nothing about its health.
+    pub too_big: bool,
+}
+
+impl Decoded {
+    /// `data` came out until something stopped it, unless `clean`.
+    fn new(data: Vec<u8>, clean: bool) -> Self {
+        Self { too_big: !clean && data.len() > MAX_OUTPUT, data, clean }
+    }
 }
 
 /// Decompresses as much as possible. `None` for a scheme we do not know.
@@ -27,7 +36,8 @@ pub fn decode(scheme: u8, data: &[u8]) -> Option<Decoded> {
     Some(match scheme {
         GZIP => gunzip(data),
         ZLIB => inflate(data),
-        NONE => Decoded { data: data.to_vec(), clean: true },
+        NONE if data.len() > MAX_OUTPUT => Decoded { data: Vec::new(), clean: false, too_big: true },
+        NONE => Decoded::new(data.to_vec(), true),
         LZ4 => lz4_blocks(data),
         _ => return None,
     })
@@ -42,7 +52,7 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
 
 fn inflate(data: &[u8]) -> Decoded {
     let fast = inflate_in_steps(data, 64 << 10);
-    if fast.clean {
+    if fast.clean || fast.too_big {
         return fast;
     }
     // How much a failing step gives back is up to the library, so go again in
@@ -62,14 +72,14 @@ fn inflate_in_steps(data: &[u8], step: usize) -> Decoded {
         let produced = (stream.total_out() - written) as usize;
         out.extend_from_slice(&chunk[..produced]);
         let Ok(status) = status else {
-            return Decoded { data: out, clean: false };
+            return Decoded::new(out, false);
         };
         if status == Status::StreamEnd {
-            return Decoded { data: out, clean: true };
+            return Decoded::new(out, true);
         }
         let stuck = produced == 0 && stream.total_in() == read;
         if stuck || out.len() > MAX_OUTPUT {
-            return Decoded { data: out, clean: false };
+            return Decoded::new(out, false);
         }
     }
 }
@@ -81,13 +91,9 @@ pub fn gunzip(data: &[u8]) -> Decoded {
     let mut chunk = [0; 4096];
     loop {
         match decoder.read(&mut chunk) {
-            Ok(0) => {
-                return Decoded { data: out, clean: true };
-            }
-            Ok(n) if out.len() + n <= MAX_OUTPUT => out.extend_from_slice(&chunk[..n]),
-            _ => {
-                return Decoded { data: out, clean: false };
-            }
+            Ok(0) => return Decoded::new(out, true),
+            Ok(n) if out.len() <= MAX_OUTPUT => out.extend_from_slice(&chunk[..n]),
+            _ => return Decoded::new(out, false),
         }
     }
 }
@@ -101,13 +107,9 @@ fn lz4_blocks(mut data: &[u8]) -> Decoded {
     let mut out = Vec::new();
     loop {
         match lz4_block(data, &mut out) {
-            Some((_, true)) => {
-                return Decoded { data: out, clean: true };
-            }
+            Some((_, true)) => return Decoded::new(out, true),
             Some((rest, false)) if out.len() <= MAX_OUTPUT => data = rest,
-            _ => {
-                return Decoded { data: out, clean: false };
-            }
+            _ => return Decoded::new(out, false),
         }
     }
 }
@@ -202,6 +204,21 @@ mod tests {
         let decoded = decode(ZLIB, &packed).unwrap();
         assert!(!decoded.clean);
         assert!(decoded.data == data, "{} of {}", decoded.data.len(), data.len());
+    }
+
+    #[test]
+    fn too_big_is_not_the_same_as_damaged() {
+        let data = vec![7; MAX_OUTPUT + (1 << 20)];
+        for (scheme, packed) in [
+            (ZLIB, deflate(&data)),
+            (GZIP, crate::testkit::gzip(&data)),
+            (LZ4, lz4_encode(&data)),
+            (NONE, data),
+        ] {
+            let decoded = decode(scheme, &packed).unwrap();
+            assert!(decoded.too_big && !decoded.clean, "scheme {scheme}");
+        }
+        assert!(!decode(ZLIB, &deflate(&text())[..900]).unwrap().too_big);
     }
 
     #[test]

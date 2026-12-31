@@ -75,20 +75,61 @@ pub fn forced_chunk_paths(dimension: &str) -> [String; 2] {
     [format!("{root}data/minecraft/chunk_tickets.dat"), format!("{root}data/chunks.dat")]
 }
 
+/// The file that holds the seed since 26.1. Before, it was in `level.dat`.
+pub const SEED: &str = "data/minecraft/world_gen_settings.dat";
+
+/// Where the structures of a dimension may be listed. Up to 1.12.2 the game kept
+/// them out of the chunks, and next to the Overworld for all dimensions; Forge
+/// gave each its own folder.
+pub fn old_structure_paths(dimension: &str) -> Vec<String> {
+    let names: &[&str] = match dimension {
+        "" => &["Village", "Mineshaft", "Stronghold", "Temple", "Monument", "Mansion"],
+        "DIM-1" => &["Fortress"],
+        "DIM1" => &["EndCity"],
+        _ => &[],
+    };
+    let folders = [Some("data".to_owned()), (!dimension.is_empty()).then(|| format!("{dimension}/data"))];
+    folders
+        .iter()
+        .flatten()
+        .flat_map(|folder| names.iter().map(move |n| format!("{folder}/{n}.dat")))
+        .collect()
+}
+
+/// Whether the game itself made this dimension, and could make it again.
+pub fn is_vanilla(dimension: &str) -> bool {
+    matches!(dimension, "" | "DIM-1" | "DIM1")
+        || matches!(
+            dimension.strip_prefix("dimensions/minecraft/"),
+            Some("overworld" | "the_nether" | "the_end")
+        )
+}
+
+/// What the game calls a dimension.
+pub fn dimension_id(dimension: &str) -> String {
+    match dimension {
+        "" => "minecraft:overworld".into(),
+        "DIM-1" => "minecraft:the_nether".into(),
+        "DIM1" => "minecraft:the_end".into(),
+        _ => match dimension.strip_prefix("dimensions/").and_then(|rest| rest.split_once('/')) {
+            Some((namespace, name)) => format!("{namespace}:{name}"),
+            None => dimension.to_owned(),
+        },
+    }
+}
+
 pub fn is_overworld(dimension: &str) -> bool {
     matches!(dimension, "" | "dimensions/minecraft/overworld")
 }
 
 /// A name people recognise.
 pub fn dimension_name(dimension: &str) -> String {
-    match dimension {
-        "" | "dimensions/minecraft/overworld" => "Overworld".into(),
-        "DIM-1" | "dimensions/minecraft/the_nether" => "Nether".into(),
-        "DIM1" | "dimensions/minecraft/the_end" => "End".into(),
-        _ => match dimension.strip_prefix("dimensions/").and_then(|rest| rest.split_once('/')) {
-            Some((namespace, name)) => format!("{namespace}:{name}"),
-            None => dimension.to_owned(),
-        },
+    let id = dimension_id(dimension);
+    match id.as_str() {
+        "minecraft:overworld" => "Overworld".into(),
+        "minecraft:the_nether" => "Nether".into(),
+        "minecraft:the_end" => "End".into(),
+        _ => id,
     }
 }
 
@@ -117,6 +158,18 @@ mod tests {
         ] {
             assert_eq!(region(path), Some((name.into(), kind)), "{path}");
         }
+    }
+
+    #[test]
+    fn tells_the_dimensions_of_the_game_from_the_others() {
+        for path in ["", "DIM1", "dimensions/minecraft/the_nether"] {
+            assert!(is_vanilla(path), "{path}");
+        }
+        for path in ["DIM7", "dimensions/ae2/spatial_storage", "dimensions/minecraft/mine"] {
+            assert!(!is_vanilla(path), "{path}");
+        }
+        assert_eq!(old_structure_paths("DIM1"), ["data/EndCity.dat", "DIM1/data/EndCity.dat"]);
+        assert!(old_structure_paths("dimensions/minecraft/the_end").is_empty());
     }
 
     #[test]

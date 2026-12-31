@@ -1,6 +1,7 @@
 //! `check` and `repair`: the same work, the second one writes.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anstream::println;
@@ -16,8 +17,8 @@ use untoast_core::world::{dimension_name, region_path};
 
 use crate::changes::Changes;
 use crate::disk;
-use crate::files::{BackupIndex, Lock, RegionFile, Spot, World};
-use crate::ui::{self, BAD, BOLD, DIM, GOOD, Progress, WARN, paint, plural};
+use crate::files::{BackupIndex, Busy, Lock, RegionFile, Spot, World};
+use crate::ui::{self, BAD, BOLD, DIM, GOOD, Progress, WARN, paint, plural, quote};
 
 pub struct Settings {
     pub options: repair::Options,
@@ -44,7 +45,13 @@ pub struct Outcome {
     files: Vec<DatOutcome>,
     /// Links that were not followed, so what is behind them was not checked.
     links: Vec<String>,
+    /// New versions of files that an earlier run had no time to put in place.
+    unfinished: Vec<String>,
+    /// Backups that hold other worlds, but not this one.
+    without_it: Vec<PathBuf>,
     applied: bool,
+    /// How many times a file was written.
+    written: usize,
     undo: Option<PathBuf>,
 }
 
@@ -55,7 +62,7 @@ struct RegionOutcome {
     kind: Kind,
     #[serde(flatten)]
     report: Report,
-    /// The file could not be read at all.
+    /// Something could not be read, so the file was left alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -66,6 +73,9 @@ struct DatOutcome {
     fault: Option<DatFault>,
     /// Where a healthy copy was found.
     copy: Option<String>,
+    /// The file, or a copy of it, could not be read, so it was left alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 impl Outcome {
@@ -73,43 +83,53 @@ impl Outcome {
         !self.files.is_empty() || self.regions.iter().any(|r| r.report.is_damaged() || r.error.is_some())
     }
 
+    /// Whether nothing is wrong any more.
     pub fn fixed(&self) -> bool {
         self.applied
             && self.files.iter().all(|f| f.copy.is_some())
-            && self.regions.iter().all(|r| r.error.is_none())
+            && self.regions.iter().all(|r| r.error.is_none() && !r.report.stays)
     }
 }
 
-pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
-    let lock = Lock::take(&root.dir);
-    if settings.apply && !settings.force && lock.is_err() {
-        bail!("{} is open in Minecraft. Stop the server or leave the world first.", root.path.display());
+/// `alone` is false when the user gave a folder with several worlds.
+pub fn run(root: Spot, alone: bool, settings: &Settings) -> Result<Outcome> {
+    let mut lock = Lock::take(&root.dir);
+    let in_use = matches!(lock, Err(Busy::Open));
+    if settings.apply {
+        if let Err(busy) = &lock
+            && !settings.force
+        {
+            bail!("{} {busy}", root.path.display());
+        }
+    } else {
+        // Only looking: a server must be able to start meanwhile.
+        lock = Ok(Lock::none());
     }
     let world = World::open(root)?;
-    let backups = settings.backups.iter().map(|path| BackupIndex::open(path)).collect::<Result<Vec<_>>>()?;
-    let level = world.level();
+    let (mut backups, mut without_it) = (Vec::new(), Vec::new());
+    for path in &settings.backups {
+        match BackupIndex::open(path, &world, alone)? {
+            Some(backup) => backups.push(backup),
+            None => without_it.push(path.clone()),
+        }
+    }
 
-    let progress = Progress::new("Reading region files", world.regions.len(), settings.json);
     let changes = if settings.apply { Some(Changes::begin(&world.root, settings.undo)?) } else { None };
-    let mut regions: Vec<RegionOutcome> = world
-        .regions
-        .par_iter()
-        .map(|file| {
-            let outcome = heal_region(&world, file, &backups, settings, changes.as_ref());
-            progress.tick();
-            outcome
-        })
-        .collect::<Result<_>>()?;
-    drop(progress);
-    regions.sort_by(|a, b| a.path.cmp(&b.path));
-
-    let files = heal_dats(&world, &backups, changes.as_ref())?;
-    let undo = changes.and_then(|changes| changes.undo_folder().map(ToOwned::to_owned));
+    let healed = heal(&world, &backups, settings, changes.as_ref());
+    let (regions, files) = match (healed, &changes) {
+        (Err(error), Some(changes)) => return Err(changes.explain(error)),
+        (healed, _) => healed?,
+    };
+    if let Some(changes) = &changes {
+        changes.sweep(&world.unfinished);
+    }
+    drop(lock);
+    let level = world.level();
     Ok(Outcome {
         name: level.name,
         version: level.version,
         size: world.size,
-        in_use: lock.is_err(),
+        in_use,
         chunks: regions
             .iter()
             .filter(|r| r.kind == Kind::Terrain)
@@ -119,10 +139,38 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
         regions,
         files,
         links: world.links,
+        unfinished: world.unfinished,
+        without_it,
         applied: settings.apply,
-        undo,
+        written: changes.as_ref().map_or(0, Changes::written),
+        undo: changes.and_then(|changes| changes.undo_folder().map(ToOwned::to_owned)),
         world: world.root.path,
     })
+}
+
+fn heal(
+    world: &World,
+    backups: &[BackupIndex],
+    settings: &Settings,
+    changes: Option<&Changes>,
+) -> Result<(Vec<RegionOutcome>, Vec<DatOutcome>)> {
+    let progress = Progress::new("Reading region files", world.regions.len(), settings.json);
+    let mut regions: Vec<RegionOutcome> = world
+        .regions
+        .par_iter()
+        .map(|file| {
+            let outcome = heal_region(world, file, backups, settings, changes);
+            progress.tick();
+            outcome
+        })
+        .collect::<Result<_>>()?;
+    drop(progress);
+    regions.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut files = Vec::new();
+    for (path, strict) in dats(world) {
+        files.extend(heal_dat(world, path, strict, backups, changes)?);
+    }
+    Ok((regions, files))
 }
 
 fn heal_region(
@@ -147,12 +195,20 @@ fn heal_region(
             return Ok(outcome);
         }
     };
-    let external = world.external(file);
+    let externals = world.externals(file);
+    let external = |pos| externals.get(pos);
     let region = Region::new(&bytes, file.pos, file.kind);
 
     // Most files are fine: only read the backups of those that are not.
     let first = diagnose(region, &external, &[], settings.options);
-    if !first.report.is_damaged() || backups.is_empty() {
+    let suspect = first.report.is_damaged() || bytes.is_empty();
+    if let Some(error) = externals.error() {
+        // What cannot be read may be fine: this is no time to repair around it.
+        outcome.report.healthy = first.report.healthy;
+        outcome.error = Some(error);
+        return Ok(outcome);
+    }
+    if !suspect || backups.is_empty() {
         outcome.report = first.report.clone();
         if let (Some(changes), Some(built)) = (changes, first.repair()) {
             write_region(world, file, built, changes)?;
@@ -160,22 +216,28 @@ fn heal_region(
         return Ok(outcome);
     }
     drop(first);
-    let copies: Vec<_> = backups
-        .iter()
-        .enumerate()
-        .filter_map(|(number, backup)| {
-            let copy = backup.region(file)?;
-            Some((number, backup, copy, backup.world.read(&copy.path).ok()?))
-        })
-        .collect();
+    let mut copies = Vec::new();
+    for (number, backup) in backups.iter().enumerate() {
+        let Some(copy) = backup.region(file) else {
+            continue;
+        };
+        match backup.world.read(&copy.path) {
+            Ok(bytes) => copies.push((number, copy, bytes, backup.world.externals(copy))),
+            Err(e) => {
+                let root = backup.world.root.path.display();
+                outcome.error = Some(format!("{} in the backup {root}: {:#}", copy.path, e.root_cause()));
+                return Ok(outcome);
+            }
+        }
+    }
     let externals: Vec<Box<External>> = copies
         .iter()
-        .map(|(_, backup, copy, _)| Box::new(backup.world.external(copy)) as Box<External>)
+        .map(|(_, _, _, externals)| Box::new(|pos| externals.get(pos)) as Box<External>)
         .collect();
     let candidates: Vec<_> = copies
         .iter()
         .zip(&externals)
-        .map(|((_, _, copy, bytes), external)| Backup {
+        .map(|((_, copy, bytes, _), external)| Backup {
             region: Region::new(bytes, copy.pos, copy.kind),
             external: external.as_ref(),
         })
@@ -185,6 +247,14 @@ fn heal_region(
         if let Remedy::Backup { number } = &mut problem.remedy {
             *number = copies[*number].0;
         }
+    }
+    if let Some((number, error)) =
+        copies.iter().find_map(|(number, _, _, externals)| Some((number, externals.error()?)))
+    {
+        let root = backups[*number].world.root.path.display();
+        outcome.report.healthy = diagnosis.report.healthy;
+        outcome.error = Some(format!("in the backup {root}, {error}"));
+        return Ok(outcome);
     }
     outcome.report = diagnosis.report.clone();
     if let (Some(changes), Some(built)) = (changes, diagnosis.repair()) {
@@ -197,45 +267,63 @@ fn heal_region(
 pub fn write_region(world: &World, file: &RegionFile, built: Built, changes: &Changes) -> Result<()> {
     for (pos, data) in &built.external {
         let path = region_path(&file.dimension, file.kind, &external_file_name(*pos));
-        if world.read(&path).ok().as_ref() != Some(data) {
+        if disk::read(&world.root.dir, &path).ok().as_ref() != Some(data) {
             changes.write(&path, data)?;
         }
     }
     if built.bytes.is_empty() { changes.delete(&file.path) } else { changes.write(&file.path, &built.bytes) }
 }
 
-fn heal_dats(world: &World, backups: &[BackupIndex], changes: Option<&Changes>) -> Result<Vec<DatOutcome>> {
-    let mut broken = Vec::new();
-    let mut look = |path: &str, strict: bool| -> Result<()> {
-        let fault = match disk::read(&world.root.dir, path) {
-            Ok(bytes) if strict => dat::read(&bytes).err(),
-            Ok(bytes) => dat::check_loosely(&bytes).err(),
-            Err(_) if path == "level.dat" => None,
-            Err(_) => return Ok(()),
-        };
-        let missing = path == "level.dat" && !world.root.dir.exists(path);
-        if fault.is_none() && !missing {
-            return Ok(());
-        }
-        let twin = format!("{path}_old");
-        let own = disk::read(&world.root.dir, &twin).ok().map(|bytes| (twin, bytes));
-        let others = backups
-            .iter()
-            .filter_map(|backup| Some((backup.world.root.path.display().to_string(), backup.dat(path)?)));
-        let copy = own.into_iter().chain(others).find(|(_, bytes)| dat::read(bytes).is_ok());
-        if missing && copy.is_none() && !world.root.dir.exists("region") && world.regions.is_empty() {
-            return Ok(());
-        }
-        if let (Some(changes), Some((_, bytes))) = (changes, &copy) {
-            changes.write(path, bytes)?;
-        }
-        broken.push(DatOutcome { path: path.to_owned(), fault, copy: copy.map(|(from, _)| from) });
-        Ok(())
+/// The `.dat` files to look at, and whether they must be what the game writes.
+fn dats(world: &World) -> impl Iterator<Item = (&str, bool)> {
+    let players = world.players.iter().map(|path| (path.as_str(), true));
+    let data = world.data.iter().map(|path| (path.as_str(), false));
+    [("level.dat", true)].into_iter().chain(players).chain(data)
+}
+
+fn heal_dat(
+    world: &World,
+    path: &str,
+    strict: bool,
+    backups: &[BackupIndex],
+    changes: Option<&Changes>,
+) -> Result<Option<DatOutcome>> {
+    let unreadable = |error: String| {
+        Ok(Some(DatOutcome { path: path.to_owned(), fault: None, copy: None, error: Some(error) }))
     };
-    look("level.dat", true)?;
-    world.players.iter().try_for_each(|path| look(path, true))?;
-    world.data.iter().try_for_each(|path| look(path, false))?;
-    Ok(broken)
+    let fault = match disk::read(&world.root.dir, path) {
+        Ok(bytes) if strict => dat::read(&bytes).err(),
+        Ok(bytes) => dat::check_loosely(&bytes).err(),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    let missing = !world.exists(path);
+    if fault.is_none() && !missing {
+        return Ok(None);
+    }
+    let mut copies = Vec::new();
+    let twin = format!("{path}_old");
+    match disk::read(&world.root.dir, &twin) {
+        Ok(bytes) => copies.push((twin, bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return unreadable(format!("{twin}: {e}")),
+    }
+    for backup in backups {
+        let root = backup.world.root.path.display().to_string();
+        match backup.dat(path) {
+            Ok(bytes) => copies.extend(bytes.map(|bytes| (root, bytes))),
+            Err(e) => return unreadable(format!("in the backup {root}: {e}")),
+        }
+    }
+    let copy = copies.into_iter().find(|(_, bytes)| dat::read(bytes).is_ok());
+    // A folder with nothing but, say, a `region` folder in it: some tools make those.
+    if missing && copy.is_none() && !world.exists("region") && world.regions.is_empty() {
+        return Ok(None);
+    }
+    if let (Some(changes), Some((_, bytes))) = (changes, &copy) {
+        changes.write(path, bytes)?;
+    }
+    Ok(Some(DatOutcome { path: path.to_owned(), fault, copy: copy.map(|(from, _)| from), error: None }))
 }
 
 /// How many problems to spell out before summing up.
@@ -254,6 +342,10 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
         );
     }
     ui::links(&outcome.links);
+    for path in &outcome.without_it {
+        let text = format!("{} has no copy of this world, so it was not used here.", path.display());
+        println!("{}", paint(WARN, text));
+    }
     println!();
 
     let mut dimensions: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
@@ -281,59 +373,75 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
 
 fn print_problems(outcome: &Outcome, settings: &Settings) {
     for file in &outcome.files {
-        let fault = file.fault.map_or("the file is missing".into(), |fault| fault.to_string());
-        println!("  {}: {fault}", paint(BOLD, &file.path));
-        match &file.copy {
-            Some(copy) => println!("    {}", paint(GOOD, format!("→ a good copy is in {copy}"))),
-            None => println!("    {}", paint(BAD, "→ no good copy, left as it is")),
+        println!("  {}: {}", paint(BOLD, &file.path), file.what());
+        match (&file.copy, &file.error) {
+            (_, Some(_)) => println!("    {}", paint(BAD, "→ left as it is")),
+            (Some(copy), _) => println!("    {}", paint(GOOD, format!("→ a good copy is in {copy}"))),
+            (None, _) => println!("    {}", paint(BAD, "→ no good copy, left as it is")),
         }
     }
-    for region in &outcome.regions {
-        if let Some(error) = &region.error {
-            println!("  {}: {}", paint(BOLD, &region.path), paint(BAD, format!("cannot be read, {error}")));
+    for RegionOutcome { path, report, error, .. } in &outcome.regions {
+        if let Some(error) = error {
+            println!("  {}: {}", paint(BOLD, path), paint(BAD, format!("cannot be read, {error}")));
+            println!("    {}", paint(BAD, "→ left as it is"));
         }
-        if !region.report.is_damaged() {
+        if !report.is_damaged() {
             continue;
         }
-        println!("  {}", paint(BOLD, &region.path));
-        match region.report.fault {
-            Some(FileFault::HeaderWiped) => println!("    the file header is blank"),
-            Some(FileFault::HeaderCut) => {
-                println!("    the file is cut before the end of its header")
+        println!("  {}", paint(BOLD, path));
+        let whole_file = match report.fault {
+            Some(FileFault::HeaderWiped) => Some("the file header is blank"),
+            Some(FileFault::HeaderCut) => Some("the file is cut before the end of its header"),
+            Some(FileFault::Emptied) => Some("the file is empty, but not in the backup"),
+            Some(FileFault::Renamed { .. }) | None => None,
+        };
+        if let Some(what) = whole_file {
+            println!("    {what}");
+            if report.stays && report.problems.is_empty() {
+                let text = "→ nothing in it can be read, left as it is. Nobody can tell what is lost.";
+                println!("    {}", paint(BAD, text));
             }
-            _ => {}
         }
         let limit = if settings.verbose { usize::MAX } else { DETAILS };
-        for problem in region.report.problems.iter().take(limit) {
+        for problem in report.problems.iter().take(limit) {
             let (style, remedy) = describe(problem, settings);
             println!("    {problem}  {}", paint(style, format!("→ {remedy}")));
         }
-        if region.report.problems.len() > limit {
-            println!(
-                "    {}",
-                paint(
-                    DIM,
-                    format!(
-                        "and {} more, see them with --verbose",
-                        ui::count(region.report.problems.len() - limit)
-                    )
-                )
-            );
+        if report.problems.len() > limit {
+            let more = ui::count(report.problems.len() - limit);
+            println!("    {}", paint(DIM, format!("and {more} more, see them with --verbose")));
+        }
+    }
+}
+
+impl DatOutcome {
+    fn what(&self) -> String {
+        match (&self.error, self.fault) {
+            (Some(error), _) => format!("cannot be read, {error}"),
+            (None, Some(fault)) => fault.to_string(),
+            (None, None) => "the file is missing".into(),
         }
     }
 }
 
 fn describe(problem: &Problem, settings: &Settings) -> (anstyle::Style, String) {
+    let older = problem.older.map_or(String::new(), |gap| format!(", {} older", ui::duration(gap)));
     match &problem.remedy {
         Remedy::Found => (GOOD, "complete copy found in this file".into()),
+        Remedy::Earlier => (GOOD, format!("an earlier save of it was still in this file{older}")),
         Remedy::Backup { number } => {
-            (GOOD, format!("complete copy in {}", settings.backups[*number].display()))
+            (GOOD, format!("complete copy in {}{older}", settings.backups[*number].display()))
         }
-        Remedy::Partial { kept, out_of } if kept == out_of => {
-            (GOOD, "readable, a few blocks may differ".into())
+        Remedy::Partial { whole: true, .. } => (GOOD, "readable, a few blocks may differ".into()),
+        Remedy::Partial { kept, out_of, .. } if kept == out_of => {
+            (WARN, "all its blocks can be saved, but not all its chests, signs and animals".into())
         }
-        Remedy::Partial { kept, out_of } => (WARN, format!("{kept} of its {out_of} sections can be saved")),
+        Remedy::Partial { kept, out_of, .. } => {
+            (WARN, format!("{kept} of its {out_of} sections can be saved"))
+        }
         Remedy::Rebuilt => (GOOD, "harmless, the game rebuilds it".into()),
+        Remedy::Moved => (GOOD, "back to its own place".into()),
+        Remedy::Left => (WARN, "left as it is".into()),
         Remedy::Lost => (BAD, "nothing left, the game will generate it again".into()),
     }
 }
@@ -358,7 +466,16 @@ fn print_notes(outcome: &Outcome) {
     }
     let unknown: usize = outcome.regions.iter().map(|r| r.report.unknown).sum();
     if unknown > 0 {
-        notes.push(format!("{} compressed by a mod, not checked.", plural(unknown, "chunk")));
+        notes.push(format!(
+            "{} in a format of a mod, of a later version, or too big: not checked, left as they are.",
+            plural(unknown, "chunk")
+        ));
+    }
+    if !outcome.unfinished.is_empty() {
+        notes.push(format!(
+            "An earlier run of untoast was stopped here. {} named .untoast-tmp can be deleted.",
+            plural(outcome.unfinished.len(), "file")
+        ));
     }
     if !notes.is_empty() {
         println!();
@@ -371,54 +488,59 @@ fn print_summary(outcome: &Outcome, settings: &Settings) {
         println!("  {}", paint(GOOD, "Nothing is damaged."));
         return;
     }
-    let problems = || outcome.regions.iter().flat_map(|r| &r.report.problems);
-    let tally = |f: fn(&Remedy) -> bool| problems().filter(|p| f(&p.remedy)).count();
-    let whole = tally(|r| matches!(r, Remedy::Found | Remedy::Backup { .. } | Remedy::Rebuilt))
-        + tally(|r| matches!(r, Remedy::Partial { kept, out_of } if kept == out_of));
-    let partial = tally(|r| matches!(r, Remedy::Partial { kept, out_of } if kept != out_of));
+    let tally = |f: fn(&Remedy) -> bool| {
+        outcome.regions.iter().flat_map(|r| &r.report.problems).filter(|p| f(&p.remedy)).count()
+    };
+    let whole = tally(|r| {
+        matches!(r, Remedy::Found | Remedy::Moved | Remedy::Rebuilt | Remedy::Partial { whole: true, .. })
+    });
+    let older = tally(|r| matches!(r, Remedy::Earlier | Remedy::Backup { .. }));
+    let partial = tally(|r| matches!(r, Remedy::Partial { whole: false, .. }));
+    let left = tally(|r| *r == Remedy::Left);
     let lost = tally(|r| *r == Remedy::Lost);
     println!();
     if outcome.damaged > 0 {
-        let verb = if outcome.applied { "saved" } else { "can be saved" };
+        let files = outcome.regions.iter().filter(|r| !r.report.problems.is_empty()).count();
+        let list = |counts: &[(usize, &str)]| {
+            let some = counts.iter().filter(|(n, _)| *n > 0);
+            let words: Vec<_> = some.map(|(n, what)| format!("{}{what}", ui::count(*n))).collect();
+            if words.is_empty() { "none".into() } else { words.join(", ") }
+        };
         println!(
-            "  {} {}: {} {verb} whole, {} in part, {} lost.",
+            "  {} {} {}: {}. Lost: {}.{}",
             paint(BOLD, plural(outcome.damaged, "damaged chunk")),
-            paint(
-                DIM,
-                format!(
-                    "in {}",
-                    plural(outcome.regions.iter().filter(|r| r.report.is_damaged()).count(), "file")
-                )
-            ),
-            ui::count(whole),
-            ui::count(partial),
-            ui::count(lost)
+            paint(DIM, format!("in {}.", plural(files, "file"))),
+            if outcome.applied { "Saved" } else { "Can be saved" },
+            list(&[(whole, " whole"), (older, " from an older copy"), (partial, " in part")]),
+            list(&[(lost, "")]),
+            if left > 0 { format!(" Left as they are: {}.", ui::count(left)) } else { String::new() }
         );
     }
-    if settings.backups.is_empty() && tally(|r| matches!(r, Remedy::Partial { .. } | Remedy::Lost)) > 0 {
+    let unknown_loss = outcome.regions.iter().any(|r| r.report.stays && r.report.problems.is_empty());
+    if settings.backups.is_empty() && (partial + lost > 0 || unknown_loss) {
         println!(
             "  {}",
             paint(DIM, "An old backup of this world may still hold them: add --backup <folder>.")
         );
     }
-    match (&outcome.undo, outcome.applied) {
-        (Some(undo), _) => {
-            println!("  {}", paint(GOOD, "Repaired."));
-            println!("  The original files are in {}", undo.display());
-            println!("  Check your world, then delete that folder. To go back: untoast undo {}", quote(undo));
-        }
-        (None, true) => println!("  {}", paint(GOOD, "Done, without an undo folder.")),
-        (None, false) => {
-            println!(
-                "  Nothing was changed. To repair: {}",
-                paint(BOLD, format!("untoast repair {} --apply", quote(&outcome.world)))
-            );
-        }
+    if !outcome.applied {
+        println!(
+            "  Nothing was changed. To repair: {}",
+            paint(BOLD, format!("untoast repair {} --apply", quote(&outcome.world)))
+        );
+        return;
     }
-}
-
-pub fn quote(path: &std::path::Path) -> String {
-    let text = path.display().to_string();
-    let plain = text.chars().all(|c| c.is_alphanumeric() || "/\\._-:".contains(c));
-    if plain { text } else { format!("\"{text}\"") }
+    let copied = outcome.files.iter().any(|file| file.copy.is_some());
+    match outcome.written {
+        0 => println!("  {}", paint(WARN, "Nothing could be repaired, so nothing was changed.")),
+        _ if !outcome.fixed() => println!("  {}", paint(WARN, "Repaired what could be. The rest is above.")),
+        _ if whole + older + partial == 0 && !copied => {
+            println!("  {}", paint(WARN, "Taken out. The game will generate these places again."));
+        }
+        _ => println!("  {}", paint(GOOD, "Repaired.")),
+    }
+    if let Some(undo) = &outcome.undo {
+        println!("  The original files are in {}", undo.display());
+        println!("  Check your world, then delete that folder. To go back: untoast undo {}", quote(undo));
+    }
 }

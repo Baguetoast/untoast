@@ -46,7 +46,7 @@ enum Command {
         #[command(flatten)]
         writing: Writing,
         /// An older copy of the world to take healthy chunks from. Can be given
-        /// several times, the preferred one first.
+        /// several times: the most recent copy of each chunk is used.
         #[arg(long, value_name = "FOLDER")]
         backup: Vec<PathBuf>,
         /// Do not keep the readable part of a chunk that has no complete copy:
@@ -62,8 +62,9 @@ enum Command {
     },
     /// Remove the chunks nobody has ever visited.
     ///
-    /// The game generates them again if someone goes there. Structures that were
-    /// partly visited are kept whole. A world pre-generated on purpose, with
+    /// The game generates them again if someone goes there. Structures are kept
+    /// whole as soon as part of them is. Do not use it on a map made in an editor:
+    /// the game cannot make that one again. A world pre-generated on purpose, with
     /// Chunky for example, loses that head start: use --keep for that area.
     Slim {
         #[command(flatten)]
@@ -79,7 +80,8 @@ enum Command {
         /// Keep everything between two corners, in blocks. Can be repeated.
         #[arg(long, value_name = "X1,Z1,X2,Z2", allow_hyphen_values = true, value_parser = parse_area)]
         keep: Vec<Area>,
-        /// Only this dimension: Overworld, Nether, End, or mod:name. Can be repeated.
+        /// Only this dimension: Overworld, Nether, End, or mod:name. Can be
+        /// repeated. Those of mods are left alone unless they are named here.
         #[arg(long, value_name = "NAME")]
         dimension: Vec<String>,
     },
@@ -130,19 +132,32 @@ fn parse_area(text: &str) -> Result<Area, String> {
     })
 }
 
+/// How a run ended, for scripts.
+enum End {
+    Fine,
+    /// Damage remains, or something was left alone because of it.
+    Damage,
+    /// Something could not be done. It was said already.
+    Failed,
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
+        Ok(End::Fine) => ExitCode::SUCCESS,
+        Ok(End::Damage) => ExitCode::from(1),
+        Ok(End::Failed) => ExitCode::from(2),
         Err(error) => {
-            eprintln!("{} {error:#}", ui::paint(ui::BAD, "error:"));
+            tell(&error);
             ExitCode::from(2)
         }
     }
 }
 
-/// Gives false when damage remains.
-fn run(command: Command) -> Result<bool> {
+fn tell(error: &anyhow::Error) {
+    eprintln!("{} {error:#}", ui::paint(ui::BAD, "error:"));
+}
+
+fn run(command: Command) -> Result<End> {
     match command {
         Command::Check { target, backup, verbose } => heal(
             &target,
@@ -170,7 +185,12 @@ fn run(command: Command) -> Result<bool> {
         ),
         Command::Slim { target, writing, margin, visited_under, keep, dimension } => {
             let settings = slim::Settings {
-                options: core_slim::Options { max_ticks: visited_under as i64 * 20, margin, keep },
+                options: core_slim::Options {
+                    max_ticks: visited_under as i64 * 20,
+                    margin,
+                    keep,
+                    ..core_slim::Options::default()
+                },
                 dimensions: dimension,
                 apply: writing.apply,
                 undo: !writing.no_undo,
@@ -179,17 +199,20 @@ fn run(command: Command) -> Result<bool> {
             };
             each_world(
                 &target,
-                |world| slim::run(world, &settings),
+                |world, _| slim::run(world, &settings),
                 |outcome| slim::print(outcome, &settings),
-            )?;
-            Ok(true)
+                slim::Outcome::complete,
+            )
         }
         Command::Undo { folder, force } => {
             let undo = changes::Undo::open(&folder)?;
             let world = undo.world.path.clone();
-            let Ok(_lock) = files::Lock::take(&undo.world.dir) else {
-                bail!("{} is open in Minecraft. Stop the server or leave the world first.", world.display());
-            };
+            let lock = files::Lock::take(&undo.world.dir);
+            if let Err(busy) = &lock
+                && !(force && matches!(busy, files::Busy::Unsure(_)))
+            {
+                bail!("{} {busy}", world.display());
+            }
             let played = undo.played_since()?;
             if played > 0 && !force {
                 bail!(
@@ -199,37 +222,65 @@ fn run(command: Command) -> Result<bool> {
             }
             let count = undo.go()?;
             println!("{} put back in {}", ui::plural(count, "file"), world.display());
-            Ok(true)
+            Ok(End::Fine)
         }
     }
 }
 
-fn heal(target: &Target, settings: &heal::Settings) -> Result<bool> {
-    let outcomes =
-        each_world(target, |world| heal::run(world, settings), |outcome| heal::print(outcome, settings))?;
-    Ok(outcomes.iter().all(|outcome| !outcome.damaged() || outcome.fixed()))
+fn heal(target: &Target, settings: &heal::Settings) -> Result<End> {
+    each_world(
+        target,
+        |world, alone| heal::run(world, alone, settings),
+        |outcome| heal::print(outcome, settings),
+        |outcome| !outcome.damaged() || outcome.fixed(),
+    )
 }
 
+/// What `--json` gives for each world.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Told<T> {
+    Done(T),
+    Failed { world: PathBuf, error: String },
+}
+
+/// Goes through every world, even when one of them fails.
 fn each_world<T: serde::Serialize>(
     target: &Target,
-    run: impl Fn(files::Spot) -> Result<T>,
+    run: impl Fn(files::Spot, bool) -> Result<T>,
     print: impl Fn(&T),
-) -> Result<Vec<T>> {
-    let mut outcomes = Vec::new();
-    for (i, world) in files::find_worlds(&target.world)?.into_iter().enumerate() {
-        let outcome = run(world)?;
-        if !target.json {
-            if i > 0 {
-                println!();
-            }
-            print(&outcome);
+    fine: impl Fn(&T) -> bool,
+) -> Result<End> {
+    let worlds = files::find_worlds(&target.world)?;
+    let alone = worlds.len() == 1;
+    let mut told = Vec::new();
+    let mut end = End::Fine;
+    for (i, world) in worlds.into_iter().enumerate() {
+        if i > 0 && !target.json {
+            println!();
         }
-        outcomes.push(outcome);
+        let path = world.path.clone();
+        told.push(match run(world, alone) {
+            Ok(outcome) => {
+                if !target.json {
+                    print(&outcome);
+                }
+                if !fine(&outcome) && !matches!(end, End::Failed) {
+                    end = End::Damage;
+                }
+                Told::Done(outcome)
+            }
+            Err(error) => {
+                tell(&error);
+                end = End::Failed;
+                Told::Failed { world: path, error: format!("{error:#}") }
+            }
+        });
     }
     if target.json {
-        println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        println!("{}", serde_json::to_string_pretty(&told)?);
     }
-    Ok(outcomes)
+    Ok(end)
 }
 
 #[cfg(test)]

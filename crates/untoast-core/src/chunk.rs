@@ -36,6 +36,10 @@ impl Kind {
     }
 }
 
+/// Real chunks start a handful of structures. A file made on purpose could hold
+/// millions, and use up the memory.
+const MAX_STRUCTURES: usize = 256;
+
 /// A rectangle of chunks, both ends included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Area {
@@ -151,7 +155,8 @@ impl Facts {
         Ok(())
     }
 
-    fn structure(&mut self, tag: u8, r: &mut Reader) -> Result<(), NbtError> {
+    /// Reads one structure, in a chunk or in the files that listed them up to 1.12.
+    pub(crate) fn structure(&mut self, tag: u8, r: &mut Reader) -> Result<(), NbtError> {
         if tag != COMPOUND {
             return r.skip(tag);
         }
@@ -174,14 +179,17 @@ impl Facts {
             }),
             _ => r.skip(tag),
         })?;
-        self.structures.extend(area);
+        if self.structures.len() < MAX_STRUCTURES {
+            self.structures.extend(area);
+        }
         Ok(())
     }
 
     fn entity(&mut self, r: &mut Reader) -> Result<(), NbtError> {
         r.entries(|name, tag, r| {
             match (name, tag) {
-                (b"CustomName", _) | (b"Owner", _) | (b"OwnerUUID", STRING) | (b"leash" | b"Leash", _) => {
+                (b"CustomName" | b"Owner" | b"OwnerName" | b"leash" | b"Leash", _)
+                | (b"OwnerUUID", STRING) => {
                     // Old versions write empty names and owners for wild animals.
                     let empty = tag == STRING && r.clone().string()?.is_empty();
                     self.cared_for |= !empty;

@@ -73,6 +73,25 @@ test("writes a zip that unzip and itself can read", async () => {
   assert.match(execFileSync("unzip", ["-t", "out.zip"], { cwd: top }).toString(), /No errors detected/);
 });
 
+test("writes and reads sizes over 4 GB", async () => {
+  // Nobody has the memory for a real one: the data is short, only the numbers are big.
+  const huge = 5_000_000_000;
+  const list = [
+    { path: "world/one.db", data: new Blob(["a"]), size: huge, length: 7, method: 8, crc: 1 },
+    { path: "world/two.db", data: new Blob(["b"]), size: huge, length: huge + 1, method: 8, crc: 2 },
+    { path: "world/level.dat", data: new Blob(["level"]), size: 5, crc: crc32(bytes("level")) },
+  ];
+  const blob = zip(list);
+  const got = await fromArchive(blob);
+  assert.deepEqual(got.map(({ size, packed }) => [size, packed.length]), [[huge, 7], [huge, huge + 1], [5, 5]]);
+  assert.equal(text(await read(got[2])), "level");
+  // The header next to each file says the same.
+  const near = new DataView(await blob.slice(got[1].packed.offset, got[1].packed.offset + 62).arrayBuffer());
+  assert.deepEqual([near.getUint32(18, true), near.getUint32(22, true)], [0xffffffff, 0xffffffff]);
+  const extra = 30 + near.getUint16(26, true);
+  assert.deepEqual([near.getUint16(extra, true), Number(near.getBigUint64(extra + 4, true)), Number(near.getBigUint64(extra + 12, true))], [1, huge, huge + 1]);
+});
+
 test("copies zip entries without unpacking them", async () => {
   const { top, files } = folder();
   execFileSync("zip", ["-qr", "world.zip", "world"], { cwd: top });

@@ -232,7 +232,14 @@ impl<'a> Reader<'a> {
 /// Checks that `buf` holds one complete compound. Bytes after it are ignored, as
 /// Minecraft does.
 pub fn validate(buf: &[u8]) -> Result<()> {
-    Reader::root(buf)?.skip(COMPOUND)
+    length(buf).map(drop)
+}
+
+/// Bytes taken by the complete compound that `buf` starts with.
+pub fn length(buf: &[u8]) -> Result<usize> {
+    let mut reader = Reader::root(buf)?;
+    reader.skip(COMPOUND)?;
+    Ok(reader.position())
 }
 
 /// Writes NBT. The caller keeps track of what is open.
