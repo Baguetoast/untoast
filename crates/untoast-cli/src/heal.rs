@@ -16,7 +16,7 @@ use untoast_core::world::{dimension_name, region_path};
 
 use crate::changes::Changes;
 use crate::disk;
-use crate::files::{BackupIndex, Lock, RegionFile, World};
+use crate::files::{BackupIndex, Lock, RegionFile, Spot, World};
 use crate::ui::{self, BAD, BOLD, DIM, GOOD, Progress, WARN, paint, plural};
 
 pub struct Settings {
@@ -80,12 +80,12 @@ impl Outcome {
     }
 }
 
-pub fn run(root: PathBuf, settings: &Settings) -> Result<Outcome> {
-    let lock = Lock::take(&root);
+pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
+    let lock = Lock::take(&root.dir);
     if settings.apply && !settings.force && lock.is_err() {
-        bail!("{} is open in Minecraft. Stop the server or leave the world first.", root.display());
+        bail!("{} is open in Minecraft. Stop the server or leave the world first.", root.path.display());
     }
-    let world = World::open(&root)?;
+    let world = World::open(root)?;
     let backups = settings.backups.iter().map(|path| BackupIndex::open(path)).collect::<Result<Vec<_>>>()?;
     let level = world.level();
 
@@ -121,7 +121,7 @@ pub fn run(root: PathBuf, settings: &Settings) -> Result<Outcome> {
         links: world.links,
         applied: settings.apply,
         undo,
-        world: root,
+        world: world.root.path,
     })
 }
 
@@ -207,23 +207,23 @@ pub fn write_region(world: &World, file: &RegionFile, built: Built, changes: &Ch
 fn heal_dats(world: &World, backups: &[BackupIndex], changes: Option<&Changes>) -> Result<Vec<DatOutcome>> {
     let mut broken = Vec::new();
     let mut look = |path: &str, strict: bool| -> Result<()> {
-        let fault = match disk::read(&world.root.join(path)) {
+        let fault = match disk::read(&world.root.dir, path) {
             Ok(bytes) if strict => dat::read(&bytes).err(),
             Ok(bytes) => dat::check_loosely(&bytes).err(),
             Err(_) if path == "level.dat" => None,
             Err(_) => return Ok(()),
         };
-        let missing = path == "level.dat" && !world.root.join(path).exists();
+        let missing = path == "level.dat" && !world.root.dir.exists(path);
         if fault.is_none() && !missing {
             return Ok(());
         }
         let twin = format!("{path}_old");
-        let own = disk::read(&world.root.join(&twin)).ok().map(|bytes| (twin, bytes));
+        let own = disk::read(&world.root.dir, &twin).ok().map(|bytes| (twin, bytes));
         let others = backups
             .iter()
-            .filter_map(|backup| Some((backup.world.root.display().to_string(), backup.dat(path)?)));
+            .filter_map(|backup| Some((backup.world.root.path.display().to_string(), backup.dat(path)?)));
         let copy = own.into_iter().chain(others).find(|(_, bytes)| dat::read(bytes).is_ok());
-        if missing && copy.is_none() && !world.root.join("region").exists() && world.regions.is_empty() {
+        if missing && copy.is_none() && !world.root.dir.exists("region") && world.regions.is_empty() {
             return Ok(());
         }
         if let (Some(changes), Some((_, bytes))) = (changes, &copy) {

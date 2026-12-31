@@ -185,18 +185,19 @@ fn run(command: Command) -> Result<bool> {
             Ok(true)
         }
         Command::Undo { folder, force } => {
-            let world = changes::world_of(&folder)?;
-            let Ok(_lock) = files::Lock::take(&world) else {
+            let undo = changes::Undo::open(&folder)?;
+            let world = undo.world.path.clone();
+            let Ok(_lock) = files::Lock::take(&undo.world.dir) else {
                 bail!("{} is open in Minecraft. Stop the server or leave the world first.", world.display());
             };
-            let played = changes::played_since(&folder, &world)?;
+            let played = undo.played_since()?;
             if played > 0 && !force {
                 bail!(
                     "{} changed since: the world was played. Going back would lose that.\nAdd --force if this is what you want.",
                     ui::plural(played, "file")
                 );
             }
-            let count = changes::undo(&folder, &world)?;
+            let count = undo.go()?;
             println!("{} put back in {}", ui::plural(count, "file"), world.display());
             Ok(true)
         }
@@ -211,7 +212,7 @@ fn heal(target: &Target, settings: &heal::Settings) -> Result<bool> {
 
 fn each_world<T: serde::Serialize>(
     target: &Target,
-    run: impl Fn(PathBuf) -> Result<T>,
+    run: impl Fn(files::Spot) -> Result<T>,
     print: impl Fn(&T),
 ) -> Result<Vec<T>> {
     let mut outcomes = Vec::new();

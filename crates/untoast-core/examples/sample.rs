@@ -41,7 +41,8 @@ fn minutes(x: i32, z: i32) -> i64 {
 
 /// The game generates well beyond what players see.
 fn generated(x: i32, z: i32) -> bool {
-    let near = |r: i32| (-r..=r).step_by(3).any(|dz| (-r..=r).step_by(3).any(|dx| minutes(x + dx, z + dz) > 0));
+    let near =
+        |r: i32| (-r..=r).step_by(3).any(|dz| (-r..=r).step_by(3).any(|dx| minutes(x + dx, z + dz) > 0));
     near(9) && (near(6) || (x * 7 + z * 13).rem_euclid(5) > 0)
 }
 

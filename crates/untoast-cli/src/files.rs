@@ -1,16 +1,31 @@
 //! Finds worlds on disk and lists what is in them.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use cap_std::fs::Dir;
 use untoast_core::chunk::Kind;
 use untoast_core::pos::{RegionPos, external_file_name};
 use untoast_core::world::{self, Item, is_overworld};
 use untoast_core::{ChunkPos, dat};
 
 use crate::disk;
+
+/// A world on disk, held open.
+pub struct Spot {
+    /// Only to show, and to find what sits next to it.
+    pub path: PathBuf,
+    pub dir: Dir,
+}
+
+impl Spot {
+    pub fn named(path: &Path) -> Result<Self> {
+        let dir = disk::folder(path).with_context(|| format!("cannot open {}", path.display()))?;
+        Ok(Self { path: path.to_owned(), dir })
+    }
+}
 
 pub struct RegionFile {
     /// Relative to the world, with `/`.
@@ -22,7 +37,7 @@ pub struct RegionFile {
 }
 
 pub struct World {
-    pub root: PathBuf,
+    pub root: Spot,
     pub regions: Vec<RegionFile>,
     pub players: Vec<String>,
     pub data: Vec<String>,
@@ -32,16 +47,16 @@ pub struct World {
 }
 
 impl World {
-    pub fn open(root: &Path) -> Result<Self> {
+    pub fn open(root: Spot) -> Result<Self> {
         let mut world = Self {
-            root: root.to_owned(),
+            root,
             regions: Vec::new(),
             players: Vec::new(),
             data: Vec::new(),
             size: 0,
             links: Vec::new(),
         };
-        world.walk("").with_context(|| format!("cannot read {}", root.display()))?;
+        world.walk("").with_context(|| format!("cannot read {}", world.root.path.display()))?;
         world.regions.sort_by_key(|file| std::cmp::Reverse(file.size));
         world.players.sort();
         world.data.sort();
@@ -50,7 +65,7 @@ impl World {
     }
 
     fn walk(&mut self, folder: &str) -> Result<()> {
-        for entry in fs::read_dir(self.root.join(folder))? {
+        for entry in self.root.dir.read_dir(if folder.is_empty() { "." } else { folder })? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
@@ -71,7 +86,7 @@ impl World {
                         || disk::ordinary(&region(&format!("{path}/region")))
                         || path == "dimensions"
                 };
-                if holds_chunks(&path) && entry.path().exists() {
+                if holds_chunks(&path) {
                     self.links.push(path);
                 }
                 continue;
@@ -96,14 +111,13 @@ impl World {
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let path = self.root.join(path);
-        disk::read(&path).with_context(|| format!("cannot read {}", path.display()))
+        disk::read(&self.root.dir, path).with_context(|| format!("cannot read {path}"))
     }
 
     pub fn level(&self) -> dat::Level {
         ["level.dat", "level.dat_old"]
             .iter()
-            .filter_map(|name| disk::read(&self.root.join(name)).ok())
+            .filter_map(|name| disk::read(&self.root.dir, name).ok())
             .filter_map(|bytes| dat::read(&bytes).ok())
             .find_map(|nbt| dat::Level::read(&nbt).ok())
             .unwrap_or_default()
@@ -113,14 +127,14 @@ impl World {
     pub fn external<'a>(&'a self, region: &'a RegionFile) -> impl Fn(ChunkPos) -> Option<Vec<u8>> + 'a {
         move |pos| {
             let path = world::region_path(&region.dimension, region.kind, &external_file_name(pos));
-            disk::read(&self.root.join(path)).ok()
+            disk::read(&self.root.dir, &path).ok()
         }
     }
 
     pub fn forced_chunks(&self, dimension: &str) -> Vec<ChunkPos> {
         world::forced_chunk_paths(dimension)
             .iter()
-            .filter_map(|path| disk::read(&self.root.join(path)).ok())
+            .filter_map(|path| disk::read(&self.root.dir, path).ok())
             .filter_map(|bytes| dat::read(&bytes).ok())
             .flat_map(|nbt| dat::forced_chunks(&nbt).unwrap_or_default())
             .collect()
@@ -140,7 +154,7 @@ impl BackupIndex {
         if worlds.len() > 1 {
             bail!("{} holds several worlds, name one of them", path.display());
         }
-        let world = World::open(&worlds.remove(0))?;
+        let world = World::open(worlds.remove(0))?;
         let regions = world
             .regions
             .iter()
@@ -164,28 +178,38 @@ impl BackupIndex {
             }
             _ => vec![path.to_owned()],
         };
-        twin.iter().find_map(|path| disk::read(&self.world.root.join(path)).ok())
+        twin.iter().find_map(|path| disk::read(&self.world.root.dir, path).ok())
     }
 }
 
 /// The world at `path`, or the ones inside it when it is a server folder.
-pub fn find_worlds(path: &Path) -> Result<Vec<PathBuf>> {
+pub fn find_worlds(path: &Path) -> Result<Vec<Spot>> {
     if !path.is_dir() {
         bail!("{} is not a folder", path.display());
     }
-    if is_world(path) {
-        return Ok(vec![path.to_owned()]);
+    let named = Spot::named(path)?;
+    if is_world(&named.dir) {
+        return Ok(vec![named]);
     }
-    let mut worlds: Vec<PathBuf> = fs::read_dir(path)
-        .with_context(|| format!("cannot read {}", path.display()))?
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let own = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-            own && !name.contains(".untoast-") && !name.contains(char::is_control) && is_world(path)
-        })
-        .collect();
-    worlds.sort();
+    let mut worlds = Vec::new();
+    for entry in named.dir.entries().with_context(|| format!("cannot read {}", path.display()))? {
+        let entry = entry?;
+        // A link could lead to the world of somebody else. Named, it is fine.
+        if !entry.metadata().is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.contains(".untoast-") || text.contains(char::is_control) {
+            continue;
+        }
+        if let Ok(dir) = named.dir.open_dir(&name)
+            && is_world(&dir)
+        {
+            worlds.push(Spot { path: path.join(&name), dir });
+        }
+    }
+    worlds.sort_by(|a, b| a.path.cmp(&b.path));
     if worlds.is_empty() {
         bail!(
             "no Minecraft Java world in {}\nGive the folder that contains level.dat, or the server folder.",
@@ -195,10 +219,10 @@ pub fn find_worlds(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(worlds)
 }
 
-fn is_world(path: &Path) -> bool {
+fn is_world(dir: &Dir) -> bool {
     ["level.dat", "level.dat_old", "region", "dimensions/minecraft/overworld/region"]
         .iter()
-        .any(|name| path.join(name).exists())
+        .any(|name| dir.symlink_metadata(name).is_ok())
 }
 
 /// Proof that no game has this world open. Minecraft locks `session.lock`; while
@@ -208,9 +232,9 @@ pub struct Lock {
 }
 
 impl Lock {
-    pub fn take(root: &Path) -> Result<Self, InUse> {
+    pub fn take(world: &Dir) -> Result<Self, InUse> {
         // Absent in some copies, or on a read-only disk: nothing can be told.
-        let Ok(file) = disk::open(&root.join("session.lock"), true) else {
+        let Ok(file) = disk::open(world, "session.lock", true) else {
             return Ok(Self { _file: None });
         };
         if try_lock(&file) { Ok(Self { _file: Some(file) }) } else { Err(InUse) }

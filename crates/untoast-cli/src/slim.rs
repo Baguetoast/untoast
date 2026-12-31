@@ -17,7 +17,7 @@ use untoast_core::world::{dimension_name, region_path};
 use untoast_core::{ChunkPos, RegionPos};
 
 use crate::changes::Changes;
-use crate::files::{Lock, RegionFile, World, spawn_chunks};
+use crate::files::{Lock, RegionFile, Spot, World, spawn_chunks};
 use crate::heal::{quote, write_region};
 use crate::ui::{self, BOLD, DIM, GOOD, Progress, WARN, paint, plural};
 
@@ -60,12 +60,12 @@ enum Seen {
     Damaged,
 }
 
-pub fn run(root: PathBuf, settings: &Settings) -> Result<Outcome> {
-    let lock = Lock::take(&root);
+pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
+    let lock = Lock::take(&root.dir);
     if lock.is_err() && !settings.force {
-        bail!("{} is open in Minecraft. Stop the server or leave the world first.", root.display());
+        bail!("{} is open in Minecraft. Stop the server or leave the world first.", root.path.display());
     }
-    let world = World::open(&root)?;
+    let world = World::open(root)?;
     let level = world.level();
     let files: Vec<&RegionFile> =
         world.regions.iter().filter(|file| wanted(file, &settings.dimensions)).collect();
@@ -144,7 +144,7 @@ pub fn run(root: PathBuf, settings: &Settings) -> Result<Outcome> {
         links: world.links,
         applied: settings.apply && written.into_inner() > 0,
         undo: changes.and_then(|changes| changes.undo_folder().map(ToOwned::to_owned)),
-        world: root,
+        world: world.root.path,
     })
 }
 
