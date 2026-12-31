@@ -11,9 +11,9 @@ use crate::pos::ChunkPos;
 
 /// First version with sections made of a palette (1.13).
 const FLATTENING: i32 = 1451;
-/// Far above any real chunk. A file made on purpose could announce millions of
-/// tiny entries, and use up the memory.
-const MAX_ENTRIES: usize = 1 << 16;
+/// For all the lists of a chunk together, and far above any real one. A file made
+/// on purpose could announce millions of tiny entries, and use up the memory.
+const MAX_ENTRIES: usize = 1 << 17;
 
 pub struct Salvaged {
     pub nbt: Vec<u8>,
@@ -21,6 +21,8 @@ pub struct Salvaged {
     pub kept: usize,
     /// How many there were, when the data says so.
     pub out_of: usize,
+    /// Every section is there, and every chest: what is gone matters less.
+    pub chests: bool,
     /// Everything was read, down to the last chest and animal.
     pub whole: bool,
     pub last_update: Option<i64>,
@@ -43,7 +45,7 @@ enum Value<'a> {
 pub fn position(nbt: &[u8]) -> Option<ChunkPos> {
     let (mut x, mut z) = (None, None);
     let mut entries = Vec::new();
-    read_entries(&mut Reader::root(nbt).ok()?, &mut entries, &mut false);
+    read_entries(&mut Reader::root(nbt).ok()?, &mut entries, &mut false, &mut { MAX_ENTRIES });
     for entry in entries {
         let Value::Whole(raw) = entry.value else { continue };
         let mut value = Reader::new(raw);
@@ -66,7 +68,7 @@ pub fn salvage(nbt: &[u8], kind: Kind, pos: ChunkPos, data_version: Option<i32>)
     let mut entries = Vec::new();
     let mut reader = Reader::root(nbt).ok()?;
     let mut nested = false;
-    let mut whole = read_entries(&mut reader, &mut entries, &mut nested);
+    let mut whole = read_entries(&mut reader, &mut entries, &mut nested, &mut { MAX_ENTRIES });
 
     let number = |name: &str| {
         entries.iter().find(|e| e.name == name.as_bytes()).and_then(|e| match e.value {
@@ -104,6 +106,7 @@ pub fn salvage(nbt: &[u8], kind: Kind, pos: ChunkPos, data_version: Option<i32>)
     }
 
     let (mut kept, mut out_of, mut worth_it) = (0, 0, kind != Kind::Terrain);
+    let mut chests = kind == Kind::Entities;
     for entry in &entries {
         match (entry.name, &entry.value) {
             // Written above, or recomputed by the game when absent.
@@ -135,7 +138,8 @@ pub fn salvage(nbt: &[u8], kind: Kind, pos: ChunkPos, data_version: Option<i32>)
             }
             (b"block_entities" | b"TileEntities", Value::Compounds(all, announced)) => {
                 let good: Vec<_> = all.iter().filter(|raw| has_id(raw).unwrap_or(false)).collect();
-                whole &= good.len() == *announced;
+                chests = good.len() == *announced;
+                whole &= chests;
                 write_list(&mut out, entry.name, &good);
             }
             // A half-read list of anything else is not worth the risk.
@@ -144,6 +148,8 @@ pub fn salvage(nbt: &[u8], kind: Kind, pos: ChunkPos, data_version: Option<i32>)
             }
             (_, Value::Compounds(..)) => whole = false,
             (name, Value::Whole(raw)) => {
+                // An empty list does not say what it could have held.
+                chests |= matches!(name, b"block_entities" | b"TileEntities") && entry.tag == LIST;
                 out.raw(&[entry.tag]);
                 out.raw(&(name.len() as u16).to_be_bytes());
                 out.raw(name);
@@ -157,7 +163,8 @@ pub fn salvage(nbt: &[u8], kind: Kind, pos: ChunkPos, data_version: Option<i32>)
     let nbt = out.finish();
     let sound = Facts::read(&nbt, kind).is_ok_and(|facts| facts.pos == Some(pos) && facts.has_content);
     let last_update = number("LastUpdate");
-    (kept > 0 && worth_it && sound).then_some(Salvaged { nbt, kept, out_of, whole, last_update })
+    let chests = chests && kept == out_of;
+    (kept > 0 && worth_it && sound).then_some(Salvaged { nbt, kept, out_of, chests, whole, last_update })
 }
 
 fn write_list(out: &mut Writer, name: &[u8], items: &[&&[u8]]) {
@@ -171,7 +178,12 @@ fn write_list(out: &mut Writer, name: &[u8], items: &[&&[u8]]) {
 
 /// Collects the entries of a compound until it, or the data, ends. Before 1.18
 /// they sat inside `Level`; `nested` says so. Gives whether the end was reached.
-fn read_entries<'a>(r: &mut Reader<'a>, entries: &mut Vec<Entry<'a>>, nested: &mut bool) -> bool {
+fn read_entries<'a>(
+    r: &mut Reader<'a>,
+    entries: &mut Vec<Entry<'a>>,
+    nested: &mut bool,
+    room: &mut usize,
+) -> bool {
     loop {
         let (name, tag) = match r.entry() {
             Ok(Some(entry)) => entry,
@@ -180,18 +192,19 @@ fn read_entries<'a>(r: &mut Reader<'a>, entries: &mut Vec<Entry<'a>>, nested: &m
         };
         let complete = if (name, tag) == (b"Level", COMPOUND) && !*nested {
             *nested = true;
-            read_entries(r, entries, nested)
+            read_entries(r, entries, nested, room)
         } else {
-            let value = if tag == LIST { read_list(r) } else { read_value(r, tag) };
+            let value = if tag == LIST { read_list(r, room) } else { read_value(r, tag) };
             let Some((value, complete)) = value else {
                 return false;
             };
             entries.push(Entry { name, tag, value });
             complete
         };
-        if !complete || entries.len() > MAX_ENTRIES {
+        if !complete || *room == 0 {
             return false;
         }
+        *room -= 1;
     }
 }
 
@@ -199,7 +212,7 @@ fn read_value<'a>(r: &mut Reader<'a>, tag: u8) -> Option<(Value<'a>, bool)> {
     raw(r, |r| r.skip(tag)).ok().map(|raw| (Value::Whole(raw), true))
 }
 
-fn read_list<'a>(r: &mut Reader<'a>) -> Option<(Value<'a>, bool)> {
+fn read_list<'a>(r: &mut Reader<'a>, room: &mut usize) -> Option<(Value<'a>, bool)> {
     let mut inside = r.clone();
     let (tag, len) = inside.list().ok()?;
     if tag != COMPOUND {
@@ -208,7 +221,10 @@ fn read_list<'a>(r: &mut Reader<'a>) -> Option<(Value<'a>, bool)> {
     let mut items = Vec::new();
     while items.len() < len {
         match raw(&mut inside, |r| r.skip(COMPOUND)) {
-            Ok(item) if items.len() < MAX_ENTRIES => items.push(item),
+            Ok(item) if *room > 0 => {
+                *room -= 1;
+                items.push(item);
+            }
             _ => return Some((Value::Compounds(items, len), false)),
         }
     }

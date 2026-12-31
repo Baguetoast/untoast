@@ -120,14 +120,14 @@ async function index(files, root) {
     const known = kinds[i];
     if (known?.type === "region") world.regions.set(keyOf(known), { ...known, path: file.path, file, external: [], backups: [] });
     else if (known?.type === "external") big.push([keyOf(known), file]);
-    else if (known) world.dats.push({ path: file.path, strict: known.type !== "data" });
+    else if (known) world.dats.push({ path: file.path, strict: known.type !== "data", player: known.type === "player" });
   });
   for (const [key, file] of big) world.regions.get(key)?.external.push(file);
   // The game writes a player to a new file, then swaps. Stopped between the two,
   // only the old one is left.
   const old = inside.map(({ path }) => path.replace(/_old$/, "")).filter((path) => path.endsWith(".dat") && !world.files.has(path));
   const olds = await pool.run("classify", { paths: old });
-  old.forEach((path, i) => olds[i]?.type === "player" && world.dats.push({ path, strict: true }));
+  old.forEach((path, i) => olds[i]?.type === "player" && world.dats.push({ path, strict: true, player: true }));
 
   const levels = ["level.dat", "level.dat_old"].map((name) => world.files.get(name)).filter(Boolean);
   world.level = {};
@@ -181,15 +181,18 @@ async function load(files, root) {
 /** Looks at a .dat file and for a good copy of it. */
 async function checkDat(dat) {
   const file = world.files.get(dat.path);
-  const fault = file ? await pool.run("dat", { file, strict: dat.strict }) : "the file is missing";
-  dat.fault = fault;
+  const fault = file ? await pool.run("dat", { file, strict: dat.strict }) : { text: "the file is missing" };
+  // Nothing says that a file too big to open is damaged, so no copy may replace it.
+  dat.unchecked = !!fault?.unchecked;
+  dat.fault = dat.unchecked ? undefined : fault?.text;
   dat.copy = undefined;
-  if (!fault) return;
+  if (!dat.fault) return;
   const name = dat.path.split("/").pop();
-  const twins = dat.path.includes("player") ? [`players/data/${name}`, `playerdata/${name}`] : [dat.path];
+  const twins = dat.player ? [`players/data/${name}`, `playerdata/${name}`] : [dat.path];
   const copies = [
     [world.files.get(`${dat.path}_old`), `${name}_old`],
-    ...backups.flatMap((backup) => twins.map((path) => [backup.files.get(path), "your backup"])),
+    // These files do not say when they were saved, but their world does.
+    ...backups.toSorted((a, b) => (b.level.played ?? 0) - (a.level.played ?? 0)).flatMap((backup) => twins.map((path) => [backup.files.get(path), "your backup"])),
   ];
   for (const [copy, from] of copies) {
     if (copy && !(await pool.run("dat", { file: copy, strict: true }))) {
@@ -202,6 +205,7 @@ async function checkDat(dat) {
 const DOUBTS = {
   modded: "a mod made it, and may keep things there that no game can make again",
   unvisited: "nobody ever went there, so it may be a map made in an editor",
+  no_spawn: "level.dat cannot be read, and it says where the spawn is. Repair the world first, then open the new one",
 };
 
 /** What a slim must not touch: chunks that are force-loaded or around the spawn, old structures, whole dimensions. */
@@ -214,7 +218,7 @@ async function protect() {
   }
   await Promise.all([...world.dimensions].map(async ([dimension, entry]) => {
     const summaries = terrain(dimension).map(({ looked }) => looked.summary);
-    entry.spared = DOUBTS[await pool.run("doubt", { dimension, summaries })];
+    entry.spared = DOUBTS[await pool.run("doubt", { dimension, summaries, level: !!world.levelFile })];
     for (const [task, paths] of Object.entries(await pool.run("lists", { dimension }))) {
       for (const file of paths.map((path) => world.files.get(path)).filter(Boolean)) {
         try {
@@ -249,17 +253,20 @@ const REMEDIES = {
   earlier: ["older", "Saved from an earlier copy, still in the file"],
   backup: ["older", "Saved: complete in your backup"],
   rebuilt: ["whole", "Harmless: the game rebuilds it"],
-  moved: ["whole", "Saved: moved back to its own place"],
+  moved: ["whole", "Nothing is lost: there was one address too many"],
   left: ["left", "Left as it is: it belongs somewhere else"],
   lost: ["lost", "Lost: the game will generate it again"],
 };
 
-function remedy({ remedy, kept, out_of, whole, older }) {
+function remedy({ remedy, kept, out_of, chests, whole, older }, { maybe_older }, kind) {
+  if (maybe_older) return ["maybe", "Saved: it was still complete in the file, but maybe not as last saved"];
   if (remedy !== "partial") {
     const [state, text] = REMEDIES[remedy];
     return [state, older ? `${text}, ${duration(older)} older` : text];
   }
   if (whole) return ["whole", "Saved, though a few blocks may differ"];
+  if (kind === "entities") return ["part", `Partly saved: ${kept} of ${plural(out_of, "animal")}`];
+  if (chests) return ["part", "Partly saved: all its blocks and chests, but not everything else"];
   if (kept === out_of) return ["part", "Partly saved: all its blocks, but not all its chests, signs and animals"];
   return ["part", `Partly saved: ${kept} of ${plural(out_of, "section")}`];
 }
@@ -267,7 +274,7 @@ function remedy({ remedy, kept, out_of, whole, older }) {
 const FILE_FAULTS = {
   header_wiped: "the file header is blank",
   header_cut: "the file is cut before the end of its header",
-  emptied: "the file is empty, but not in your backup",
+  emptied: "the file is empty, but it had chunks",
 };
 
 function show() {
@@ -311,13 +318,13 @@ function showMap(view) {
 
 function showDamage() {
   const rows = [];
-  const tally = { whole: 0, older: 0, part: 0, left: 0, lost: 0 };
+  const tally = { whole: 0, maybe: 0, older: 0, part: 0, left: 0, lost: 0 };
   const row = (where, what, [state, text]) => rows.push({ where, what, state, text });
   for (const { path, fault, copy, from } of world.dats) {
     if (fault) row(path, fault, copy ? ["whole", `Saved: good copy in ${from}`] : ["lost", "No good copy: left as it is"]);
   }
   let chunks = 0;
-  for (const { path, looked } of seen()) {
+  for (const { path, kind, looked } of seen()) {
     if (looked.error) row(path, looked.error, ["lost", "Cannot be read: left as it is"]);
     const fault = FILE_FAULTS[looked.report?.fault];
     if (fault && !looked.report.problems.length) {
@@ -325,10 +332,10 @@ function showDamage() {
       row(path, fault, state);
     }
     looked.report?.problems.forEach((problem, i) => {
-      const [state, text] = remedy(problem);
+      const [state, text] = remedy(problem, looked.problems[i], kind);
       chunks++;
       tally[state]++;
-      row(path, looked.problems[i], [state, text]);
+      row(path, looked.problems[i].text, [state, text]);
     });
   }
   const files = new Set(rows.map(({ where }) => where)).size;
@@ -346,6 +353,7 @@ function showDamage() {
   const some = (count) => (named ? number.format(count) : ((named = true), plural(count, "chunk")));
   $("#outcome").textContent = [
     tally.whole && `${some(tally.whole)} can be saved whole`,
+    tally.maybe && `${some(tally.maybe)} can be saved whole but maybe not as last saved`,
     tally.older && `${some(tally.older)} can come back from an older copy`,
     tally.part && `${some(tally.part)} can be saved in part`,
     tally.left && `${some(tally.left)} will stay as ${tally.left === 1 ? "it is" : "they are"}`,
@@ -369,7 +377,12 @@ function showNotes() {
   const reports = seen().filter(({ looked }) => looked.report).map(({ path, looked }) => ({ path, ...looked.report }));
   const total = (count) => reports.reduce((sum, report) => sum + count(report), 0);
   const [unlisted, unknown] = [total(({ unlisted }) => unlisted.length), total(({ unknown }) => unknown)];
+  const blank = reports.filter(({ healthy, unknown, problems, unlisted }) => !healthy && !unknown && !problems.length && unlisted.length > 1);
+  const unchecked = world.dats.filter((dat) => dat.unchecked);
   const notes = [
+    backups.some(({ verified }) => !verified) && "Nothing proves that your backup is of this world: one of the two has no level.dat with a seed.",
+    ...unchecked.map(({ path }) => `${path} is too big to be checked, and left as it is.`),
+    ...blank.map(({ path }) => `No chunk is listed any more in ${path}, but some are still there.`),
     ...reports.filter(({ fault }) => fault?.renamed).map(({ path, fault: { renamed: { from } } }) =>
       `${path} holds the chunks of r.${from.x}.${from.z}.mca. Somebody renamed it; left as it is.`),
     unlisted && `${plural(unlisted, "chunk")} no longer listed by their file can still be read. Usually deleted on purpose; if not, the command line tool brings them back with repair --resurrect.`,
@@ -413,10 +426,10 @@ async function slim() {
   for (const { tally } of plans.values()) removed += tally.removed;
   for (const region of seen()) {
     before += region.file.size;
-    after += sizeAfter(region, plans.get(region.dimension)?.remove.get(`${region.x},${region.z}`));
+    after += plans.has(region.dimension) ? sizeAfter(region, plans.get(region.dimension).remove.get(`${region.x},${region.z}`)) : region.file.size;
   }
-  $("#gain").textContent = removed && after < before
-    ? `${plural(removed, "chunk")} nobody needs: ${size(before)} would become about ${size(after)}.`
+  $("#gain").textContent = after < before
+    ? `${removed ? `${plural(removed, "chunk")} nobody needs` : "No chunk to remove, but the files have holes"}: ${size(before)} would become about ${size(after)}.`
     : "Nothing to gain here: every chunk was visited, or is next to one that was.";
   const spared = [...world.dimensions.values()].filter(({ spared }) => spared);
   const { repair } = $("#work").elements;
@@ -429,8 +442,11 @@ async function slim() {
 }
 
 function sizeAfter({ file, looked }, remove) {
-  if (!remove || looked.damaged || looked.error) return file.size;
-  const kept = looked.sectors.reduce((sum, sectors, i) => sum + (has(remove, i) ? 0 : sectors), 0);
+  if (looked.damaged || looked.error) return file.size;
+  const total = (keep) => looked.sectors.reduce((sum, sectors, i) => sum + (keep(i) ? sectors : 0), 0);
+  // Nobody counted the room of the chunks that no list names.
+  if (looked.loose.length) return file.size - (remove ? total((i) => has(remove, i)) * 4096 : 0);
+  const kept = total((i) => !remove || !has(remove, i));
   return Math.min(file.size, kept ? 8192 + kept * 4096 : 0);
 }
 
@@ -490,11 +506,11 @@ async function build() {
     }
     if (wanted.slim) {
       const plans = await planAll();
-      const targets = seen().filter(({ dimension, x, z }) => plans.get(dimension)?.remove.has(`${x},${z}`));
+      const targets = seen().filter(({ dimension, looked }) => plans.has(dimension) && !looked.damaged && !looked.error);
       await each(targets, "Removing chunks", async (region) => {
         const { dimension, x, z, looked } = region;
-        if (looked.damaged || looked.error) return;
-        const trimmed = await pool.run("trim", { region: bare(region), remove: plans.get(dimension).remove.get(`${x},${z}`) });
+        const remove = plans.get(dimension).remove.get(`${x},${z}`);
+        const trimmed = await pool.run("trim", { region: bare(region), remove, loose: looked.loose });
         if (!trimmed) return;
         add(trimmed.files);
         trimmed.gone.forEach((path) => gone.add(path));
@@ -557,6 +573,7 @@ async function addBackup(files) {
   const backup = await index(files, twins[0]);
   const [ours, theirs] = [world, backup].map(({ level }) => level.seed);
   if (ours && theirs && ours !== theirs) throw new Error("This is a backup of another world: it was not made from the same seed.");
+  backup.verified = !!ours && ours === theirs;
   backups.push(backup);
   const suspects = seen().filter(({ looked, file }) => looked.damaged || !file.size);
   await each(suspects, "Comparing with the backup", async (region) => {

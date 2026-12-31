@@ -129,13 +129,18 @@ For each damaged chunk, untoast tries the best remedy first:
 
 1. **The chunk itself, read more patiently.** Often everything is there and only its label is wrong: size, compression,
    position, checksum.
-2. **A complete copy**, in the same file or in a backup. It takes the most recent one, and says how much older it is.
+2. **A complete copy**, in the same file or in a backup. It takes the most recent one, and says how much older it is, or
+   that it may be older.
 3. **The part that can still be read.** A chunk is a stack of independent 16×16×16 sections. The sound ones stay, the
    others become air. `--no-partial` turns this off.
 4. **Nothing left:** the chunk is taken out cleanly, and the game generates it again.
 
 When untoast can read something but not make sense of it, because of a mod or a later version, it leaves it in place and
-says so. It refuses a backup made from another seed: the same place there is somebody else's house.
+says so. It refuses a backup made from another seed: the same place there is somebody else's house. When one of the two
+worlds does not tell its seed, it warns you.
+
+Some chunks can be read although their file no longer lists them. Most were deleted on purpose, so untoast only counts
+them, and keeps them where they are. `untoast repair world --resurrect --apply` brings them back.
 
 It also puts back `level.dat` from `level.dat_old`, and player files from their `.dat_old` or from your backup.
 
@@ -182,9 +187,10 @@ holes, so repair first: `slim` leaves damaged files alone.
   See [SECURITY.md](SECURITY.md).
 
 We break real worlds at random to test it: flipped bits, wiped sectors, cut files, swapped addresses, blank headers. A
-second reader, written apart in Python, then checks that no healthy chunk was lost or changed. You can run
-[the same test](tools/torture.py) on a copy of your world. We also opened a partly repaired chunk with a real Minecraft
-26.4.1 server: the saved blocks were in place, the rest was air, and the game did not complain.
+second reader, written apart in Python, then checks that no healthy chunk was lost or changed, and that untoast told
+about every other one. You can run [the same test](tools/torture.py) on a copy of your world. We also opened a partly
+repaired chunk with a real Minecraft 26.4.1 server: the saved blocks were in place, the rest was air, and the game did
+not complain.
 
 ## For hosts and panels
 

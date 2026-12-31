@@ -17,13 +17,17 @@ use anyhow::{Context, Error, Result, anyhow, bail};
 use cap_std::fs::{Dir, OpenOptions};
 
 use crate::disk;
-use crate::files::Spot;
+use crate::files::{Spot, World, is_world};
 use crate::ui::{plural, quote};
 
 const JOURNAL: &str = "journal.txt";
 const FILES: &str = "files";
 const HEADER: &str = "untoast undo folder, version 1";
 const MARK: &str = ".untoast-";
+/// Where the undo folder is, seen from the world. A world may well hold a folder
+/// that bears its own name, so nobody could tell later.
+const BESIDE: &str = "beside";
+const INSIDE: &str = "inside";
 
 pub struct Changes {
     world: Spot,
@@ -148,14 +152,17 @@ impl Vault {
         // Next to the world, unless that is another disk: in a container, the
         // world is often mounted alone and the rest vanishes with it.
         let beside = disk::parent(&world.dir).ok().filter(|parent| disk::same_disk(parent, &world.dir));
-        let spots = [world.path.parent().zip(beside), Some((&world.path, world.dir.try_clone()?))];
+        let spots = [
+            world.path.parent().zip(beside).map(|(path, dir)| (BESIDE, path, dir)),
+            Some((INSIDE, &world.path, world.dir.try_clone()?)),
+        ];
         let mut error = None;
-        for (path, dir) in spots.into_iter().flatten() {
+        for (place, path, dir) in spots.into_iter().flatten() {
             for attempt in 0..100 {
                 let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
                 let name = format!("{name}{MARK}{stamp}{suffix}");
                 match dir.create_dir(&name) {
-                    Ok(()) => return Self::fill(path.join(&name), dir.open_dir(&name)?, world),
+                    Ok(()) => return Self::fill(path.join(&name), dir.open_dir(&name)?, world, place),
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                     Err(e) => {
                         error = Some(e);
@@ -170,7 +177,7 @@ impl Vault {
         }
     }
 
-    fn fill(path: PathBuf, dir: Dir, world: &Spot) -> Result<Self> {
+    fn fill(path: PathBuf, dir: Dir, world: &Spot, place: &str) -> Result<Self> {
         dir.create_dir(FILES)?;
         let files = dir.open_dir(FILES)?;
         // Before the folder changes hands, and never over a file that is there.
@@ -178,7 +185,7 @@ impl Vault {
         let owner = world.dir.dir_metadata()?;
         disk::own(&files, &owner);
         disk::own(&dir, &owner);
-        writeln!(journal, "{HEADER}\nworld\t{}", world.path.display())?;
+        writeln!(journal, "{HEADER}\n{place}\t{}", world.path.display())?;
         journal.sync_all()?;
         Ok(Self { path, files, journal: Mutex::new(journal) })
     }
@@ -207,8 +214,9 @@ enum Step {
 }
 
 impl Undo {
-    /// The world is the one that the folder sits next to, or in. The journal names
-    /// it too, but whoever can write there could name the world of somebody else.
+    /// The world is the one that the folder sits next to, or in: the journal says
+    /// which. It names the world too, but only to show: whoever can write there could
+    /// name the world of somebody else.
     pub fn open(path: &Path) -> Result<Self> {
         let stranger = || format!("{} is not an untoast undo folder", path.display());
         let path = plain(path.canonicalize().with_context(stranger)?);
@@ -222,17 +230,20 @@ impl Undo {
         if journal.lines().next() != Some(HEADER) {
             bail!("{} was not written by this version of untoast", path.display());
         }
-        let beside = name.split_once(MARK).map(|(world, _)| world).filter(|w| !matches!(*w, "" | "." | ".."));
-        let world = if let Some(world) = beside.filter(|world| is_folder(&parent, world)) {
-            Spot { path: above.join(world), dir: parent.open_dir(world)? }
-        } else if parent.exists("level.dat") || parent.exists("region") {
-            Spot { path: above.to_owned(), dir: parent.try_clone()? }
-        } else {
-            let from = journal.lines().nth(1).and_then(|line| line.strip_prefix("world\t"));
-            bail!(
-                "the world of this undo folder is not next to it. Put it back beside {:?} first.",
-                from.unwrap_or("its world")
-            );
+        let (place, from) =
+            journal.lines().nth(1).and_then(|line| line.split_once('\t')).with_context(stranger)?;
+        let twin = name.rsplit_once(MARK).map(|(world, _)| world).filter(|w| !matches!(*w, "" | "." | ".."));
+        let world = match (place, twin) {
+            (BESIDE, Some(world)) if is_folder(&parent, world) => {
+                Spot { path: above.join(world), dir: parent.open_dir(world)? }
+            }
+            (INSIDE, _) if is_world(&parent) => Spot { path: above.to_owned(), dir: parent.try_clone()? },
+            (BESIDE | INSIDE, _) => {
+                bail!(
+                    "the world of this undo folder is not where it was. Put the folder back {place} {from:?} first."
+                )
+            }
+            _ => bail!(stranger()),
         };
         Ok(Self { steps: steps(&journal)?, world, vault, parent, name })
     }
@@ -262,6 +273,13 @@ impl Undo {
                 count += 1;
             }
             let _ = disk::clear(world, path);
+        }
+        // New versions that the run had no time to announce.
+        let again = Spot { path: self.world.path.clone(), dir: world.try_clone()? };
+        for path in World::open(again).map(|world| world.unfinished).unwrap_or_default() {
+            if let Some(path) = disk::unfinished(&path) {
+                let _ = disk::clear(world, path);
+            }
         }
         // Windows does not remove a folder that is open.
         drop((files, self.vault));
@@ -420,7 +438,7 @@ mod tests {
         fs::create_dir_all(vault.join("files/region")).unwrap();
         fs::write(vault.join("files").join(A), "kept").unwrap();
         fs::write(dir.path().join("server.properties"), "mine").unwrap();
-        fs::write(vault.join(JOURNAL), format!("{HEADER}\nworld\t/etc\n{journal}")).unwrap();
+        fs::write(vault.join(JOURNAL), format!("{HEADER}\nbeside\t/etc\n{journal}")).unwrap();
         (dir, world, vault)
     }
 

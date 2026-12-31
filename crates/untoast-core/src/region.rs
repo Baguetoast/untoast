@@ -111,6 +111,11 @@ pub struct Strays<'a> {
     pub complete: Vec<Stray<'a>>,
     /// Damaged chunks that still say where they belong, with their sector.
     pub damaged: Vec<(ChunkPos, usize)>,
+    /// What looks like chunks that a mod compressed in its own way: they cannot
+    /// say where they belong.
+    pub foreign: usize,
+    /// Free sectors with nothing but zeros.
+    pub blank: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -266,6 +271,11 @@ impl<'a> Region<'a> {
         let mut sector = 2;
         while sector < sectors {
             let next = if free[sector] { self.stray_at(sector, external, &mut found) } else { None };
+            let start = sector * SECTOR;
+            let content = &self.bytes[start..self.bytes.len().min(start + SECTOR)];
+            if free[sector] && content.iter().all(|byte| *byte == 0) {
+                found.blank.push(sector);
+            }
             sector += next.unwrap_or(1);
         }
         found
@@ -274,6 +284,10 @@ impl<'a> Region<'a> {
     /// Gives the number of sectors to skip when there was a complete chunk.
     fn stray_at(&self, sector: usize, external: &External, found: &mut Strays<'a>) -> Option<usize> {
         let room = self.room(sector)?;
+        if room[4] == codec::CUSTOM && names_a_mod(room) {
+            found.foreign += 1;
+            return None;
+        }
         // Cheap test first: most free sectors hold the middle of something.
         let plausible = match *room.get(4)? {
             codec::GZIP => room.get(5..7)? == [0x1f, 0x8b],
@@ -309,10 +323,23 @@ impl<'a> Region<'a> {
     }
 }
 
+/// Whether a chunk of the custom type starts here: its data opens with the name of
+/// the compression, such as `some_mod:zstd`.
+fn names_a_mod(room: &[u8]) -> bool {
+    let length = u32::from_be_bytes(room[..4].try_into().expect("four bytes")) as usize;
+    let name =
+        room.get(5..7).and_then(|len| room.get(7..)?.get(..u16::from_be_bytes([len[0], len[1]]).into()));
+    length.saturating_add(4) <= room.len()
+        && name.is_some_and(|name| {
+            name.contains(&b':') && name.iter().all(|b| b.is_ascii_alphanumeric() || b"_-./:".contains(b))
+        })
+}
+
 /// Assembles a new region file, compact and in order.
 pub struct Builder<'a> {
     pos: RegionPos,
     slots: Vec<Option<(Stored<'a>, u32)>>,
+    loose: Vec<Stored<'a>>,
 }
 
 /// A finished region file.
@@ -325,20 +352,25 @@ pub struct Built {
 
 impl<'a> Builder<'a> {
     pub fn new(pos: RegionPos) -> Self {
-        Self { pos, slots: vec![None; CHUNKS] }
+        Self { pos, slots: vec![None; CHUNKS], loose: Vec::new() }
     }
 
     pub fn set(&mut self, index: usize, stored: Stored<'a>, timestamp: u32) {
         self.slots[index] = Some((stored, timestamp));
     }
 
-    pub fn clear(&mut self, index: usize) {
-        self.slots[index] = None;
+    /// Keeps a chunk in the file without listing it, as it was. The game ignores
+    /// it, and will write over it one day.
+    pub fn set_loose(&mut self, stored: Stored<'a>) {
+        // A `.mcc` file stays where it is without any help.
+        if !stored.external {
+            self.loose.push(stored);
+        }
     }
 
     pub fn build(self) -> Built {
         let mut external = Vec::new();
-        if self.slots.iter().all(Option::is_none) {
+        if self.slots.iter().all(Option::is_none) && self.loose.is_empty() {
             return Built { bytes: Vec::new(), external };
         }
         let mut bytes = vec![0; HEADER];
@@ -350,13 +382,7 @@ impl<'a> Builder<'a> {
             // Chunks over 1 MiB go to their own file, except in worlds from the
             // days when they stayed inline.
             let outside = stored.external;
-            let (scheme, body): (u8, &[u8]) =
-                if outside { (stored.scheme | EXTERNAL, &[]) } else { (stored.scheme, &stored.data) };
-            bytes.extend((body.len() as u32 + 1).to_be_bytes());
-            bytes.push(scheme);
-            bytes.extend_from_slice(body);
-            bytes.resize(bytes.len().next_multiple_of(SECTOR), 0);
-
+            stored.write(&mut bytes);
             let count = (bytes.len() / SECTOR - sector).min(255);
             let address = (sector as u32) << 8 | count as u32;
             bytes[index * 4..][..4].copy_from_slice(&address.to_be_bytes());
@@ -365,11 +391,21 @@ impl<'a> Builder<'a> {
                 external.push((self.pos.chunk(index), stored.data.into_owned()));
             }
         }
+        self.loose.iter().for_each(|stored| stored.write(&mut bytes));
         Built { bytes, external }
     }
 }
 
 impl Stored<'_> {
+    fn write(&self, bytes: &mut Vec<u8>) {
+        let (scheme, body): (u8, &[u8]) =
+            if self.external { (self.scheme | EXTERNAL, &[]) } else { (self.scheme, &self.data) };
+        bytes.extend((body.len() as u32 + 1).to_be_bytes());
+        bytes.push(scheme);
+        bytes.extend_from_slice(body);
+        bytes.resize(bytes.len().next_multiple_of(SECTOR), 0);
+    }
+
     /// Room it takes in a region file. The header may say otherwise.
     pub fn sectors(&self) -> usize {
         if self.external { 1 } else { (self.data.len() + 5).div_ceil(SECTOR) }

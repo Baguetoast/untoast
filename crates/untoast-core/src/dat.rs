@@ -18,6 +18,8 @@ pub enum DatFault {
     AllZeros,
     Garbled,
     NotNbt,
+    /// Not damage: it may be fine, but nobody looked.
+    TooBig,
 }
 
 impl fmt::Display for DatFault {
@@ -27,6 +29,7 @@ impl fmt::Display for DatFault {
             Self::AllZeros => "the file is all zeros, as after a power cut",
             Self::Garbled => "its compressed data is damaged",
             Self::NotNbt => "its content is not valid",
+            Self::TooBig => "it is too big to be checked",
         })
     }
 }
@@ -41,6 +44,9 @@ pub fn read(bytes: &[u8]) -> Result<Vec<u8>, DatFault> {
     }
     let (data, clean) = if bytes.starts_with(&[0x1f, 0x8b]) {
         let decoded = codec::gunzip(bytes);
+        if decoded.too_big {
+            return Err(DatFault::TooBig);
+        }
         (decoded.data, decoded.clean)
     } else {
         (bytes.to_vec(), true)
@@ -72,6 +78,8 @@ pub struct Level {
     pub spawn_dimension: Option<String>,
     /// Since 26.1 it has a file of its own, see [`seed`].
     pub seed: Option<i64>,
+    /// When it was last played, in milliseconds since 1970.
+    pub played: Option<i64>,
 }
 
 impl Level {
@@ -86,6 +94,7 @@ impl Level {
                 match (name, tag) {
                     (b"LevelName", STRING) => level.name = Some(text(r.string()?)),
                     (b"DataVersion", _) => level.data_version = r.integer(tag)?.map(|v| v as i32),
+                    (b"LastPlayed", LONG) => level.played = Some(r.i64()?),
                     (b"SpawnX", _) => x = r.integer(tag)?,
                     (b"SpawnZ", _) => z = r.integer(tag)?,
                     (b"RandomSeed", LONG) => level.seed = Some(r.i64()?),
@@ -253,6 +262,9 @@ mod tests {
         assert_eq!(read(b"{\"json\":true}"), Err(DatFault::NotNbt));
         assert_eq!(check_loosely(b"{\"json\":true}"), Ok(()));
         assert_eq!(check_loosely(&[0; 900]), Err(DatFault::AllZeros));
+        let mut big = Writer::root();
+        big.long_array("everything", &vec![7; 9 << 20]);
+        assert_eq!(read(&gzip(&big.finish())), Err(DatFault::TooBig));
     }
 
     #[test]

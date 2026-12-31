@@ -155,6 +155,46 @@ try {
   assert.equal(restored.chunks, check(join(work, "same", "Home")).chunks);
   assert.ok(existsSync(join(whole, player)));
 
+  // No level.dat, chunks that no list names, a mod's file too big to be opened, and
+  // another one with a name that looks like a player's.
+  const odd = make("odd", seed, good);
+  writeFileSync(join(odd, "level.dat"), Buffer.alloc(500));
+  const holed = Buffer.from(good);
+  const first = [...Array(1024).keys()].filter((i) => holed.readUInt32BE(i * 4)).slice(0, 3);
+  first.forEach((i) => holed.writeUInt32BE(0, i * 4));
+  writeFileSync(join(odd, file), holed);
+  mkdirSync(join(odd, "data"));
+  writeFileSync(join(odd, "data/player_stats.dat"), Buffer.alloc(900));
+  const longs = 9 << 20;
+  const huge = Buffer.alloc(14 + longs * 8);
+  huge.set([10, 0, 0, 12, 0, 3, 97, 108, 108]);
+  huge.writeInt32BE(longs, 9);
+  writeFileSync(join(odd, "data/huge.dat"), gzipSync(huge));
+  await page.click("#again");
+  await page.setInputFiles("#start input[webkitdirectory]", odd);
+  await page.waitForSelector("#report:visible");
+  assert.match(await text("#notes"), /data\/huge\.dat is too big to be checked/);
+  assert.match(await text("#notes"), /3 chunks no longer listed/);
+  assert.match(await text("#spared"), /Overworld is left alone: level\.dat cannot be read/);
+  const old = make("old", seed, good);
+  mkdirSync(join(old, "data"));
+  writeFileSync(join(old, "data/player_stats.dat"), level("stats", 0n));
+  await backup(old);
+  await page.waitForFunction(() => document.querySelector("#notes").innerText.includes("Nothing proves"));
+  assert.match(await text("#details tbody"), /data\/player_stats\.dat\s+.*\s+Saved: good copy in your backup/);
+
+  // With its level.dat back, the chunks that nothing lists survive a slim.
+  writeFileSync(join(odd, "level.dat"), level("Home", seed));
+  await page.click("#again");
+  await page.setInputFiles("#start input[webkitdirectory]", odd);
+  await page.waitForSelector("#report:visible");
+  await page.uncheck("input[name=repair]");
+  await page.check("input[name=slim]");
+  await page.check("#whole");
+  const slimmed = check(join(unzip((await download("odd.zip")).path, "slimmed"), "Home"));
+  assert.ok(slimmed.chunks < check(odd).chunks);
+  assert.equal(slimmed.regions.find(({ path }) => path === file).unlisted.length, 3);
+
   // Something that is not a world.
   await page.click("#again");
   await page.setInputFiles("#start input[accept]", join(web, "app.js"));

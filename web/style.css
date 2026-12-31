@@ -616,7 +616,7 @@ tr:last-child td {
   border-bottom: 0;
 }
 
-td:is([data-state="whole"], [data-state="older"]) {
+td:is([data-state="whole"], [data-state="maybe"], [data-state="older"]) {
   color: var(--good);
 }
 

@@ -2,15 +2,16 @@
 //!
 //! For each damaged chunk, in this order:
 //!
-//! 1. the chunk itself, when only its address or its label was wrong;
+//! 1. the chunk itself, when only its address or its label was wrong, or when no
+//!    block and no chest is missing;
 //! 2. the most recent complete copy, from the same file or from the backups;
 //! 3. what can still be read of the damaged one;
 //! 4. nothing: the chunk is taken out and Minecraft generates it again.
 //!
 //! Healthy chunks are copied byte for byte, never re-encoded. What can be read but
-//! not understood is left where it is.
+//! not understood is left where it is. Whatever changes or goes is in the report.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -50,17 +51,20 @@ impl Default for Options {
 pub enum Remedy {
     /// The chunk is complete: only its address or its label was wrong.
     Found,
-    /// An earlier save of it was still in the same file.
+    /// A complete copy of it was still in the same file, but not the last save, or
+    /// nothing proves that it is.
     Earlier,
     /// Taken from a backup, by its number in the list.
     Backup { number: usize },
     /// Read what could be read. `whole` when everything could: only a checksum was
     /// wrong, and at worst a few blocks have changed. Otherwise what came after the
-    /// damage is gone, even when every section was before it.
-    Partial { kept: usize, out_of: usize, whole: bool },
+    /// damage is gone, even when every section was before it. `chests` when these
+    /// sections and all the block entities were.
+    Partial { kept: usize, out_of: usize, chests: bool, whole: bool },
     /// Damaged for good, but the game rebuilds this kind of data by itself.
     Rebuilt,
-    /// It belongs elsewhere in this file, and goes back there.
+    /// There never was such a chunk: the header had one address too many, that of
+    /// another chunk, which is in its own place.
     Moved,
     /// It can be read, but does not belong here. Left as it is.
     Left,
@@ -81,6 +85,15 @@ pub struct Problem {
     pub older: Option<u64>,
 }
 
+impl Problem {
+    /// Whether a complete copy was found without anything to compare it with: the
+    /// last save may have been a later one.
+    pub fn maybe_older(&self) -> bool {
+        let nothing_left = self.fault.as_ref().is_none_or(Fault::in_header);
+        self.remedy == Remedy::Earlier && self.older.is_none() && nothing_left
+    }
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "chunk {}, {}: ", self.chunk.x, self.chunk.z)?;
@@ -99,7 +112,7 @@ pub enum FileFault {
     HeaderCut,
     /// The header is blank, but something follows it.
     HeaderWiped,
-    /// The file is empty although a backup has chunks for it.
+    /// The file is empty although a backup, or `.mcc` files, have chunks for it.
     Emptied,
     /// Most chunks say they belong to another region: somebody renamed the
     /// file. Not damage, so untoast leaves it alone.
@@ -145,6 +158,8 @@ pub struct Diagnosis<'a> {
     region: Region<'a>,
     kept: BTreeMap<usize, Stored<'a>>,
     fixes: BTreeMap<usize, Stored<'a>>,
+    /// Readable, but listed nowhere: stays in the file, as it was.
+    loose: Vec<Stored<'a>>,
 }
 
 /// Looks at every chunk of a region file.
@@ -161,6 +176,7 @@ pub fn diagnose<'a>(
         region,
         kept: BTreeMap::new(),
         fixes: BTreeMap::new(),
+        loose: Vec::new(),
     };
     let mut broken: BTreeMap<usize, Option<Fault>> = BTreeMap::new();
     let mut used = Vec::new();
@@ -188,7 +204,6 @@ pub fn diagnose<'a>(
             }
         }
     }
-    diagnosis.report.healthy = diagnosis.facts.len();
     diagnosis.report.wasted = wasted(&region, &used);
 
     if let Some(from) = renamed(&region, &diagnosis, &broken) {
@@ -199,19 +214,24 @@ pub fn diagnose<'a>(
             diagnosis.report.problems.push(Problem { chunk, fault, remedy: Remedy::Left, older: None });
         }
         diagnosis.report.stays = !diagnosis.report.problems.is_empty();
+        diagnosis.report.healthy = diagnosis.facts.len();
         return diagnosis;
     }
+    // The name of a `.mcc` file says which chunk it holds, whatever the header says.
+    let outside: BTreeMap<usize, Stray> = (0..CHUNKS)
+        .filter(|index| !diagnosis.kept.contains_key(index))
+        .filter_map(|index| Some((index, unlabelled(&region, index, external)?)))
+        .collect();
     // Nothing in the file says which chunks were there: ask the backups.
     let wiped = region.header_wiped();
-    let saved = |index: usize| backups.iter().any(|backup| backup.region.address(index).is_some());
+    let in_backup = |index: &usize| backups.iter().any(|backup| backup.region.address(*index).is_some());
+    let saved: BTreeSet<usize> =
+        (0..CHUNKS).filter(|index| outside.contains_key(index) || in_backup(index)).collect();
     diagnosis.report.fault = if region.header_cut() {
         Some(FileFault::HeaderCut)
     } else if wiped {
         Some(FileFault::HeaderWiped)
-    } else if region.is_empty()
-        && (region.kind == Kind::Terrain || options.resurrect)
-        && (0..CHUNKS).any(saved)
-    {
+    } else if region.is_empty() && (region.kind == Kind::Terrain || options.resurrect) && !saved.is_empty() {
         Some(FileFault::Emptied)
     } else {
         None
@@ -219,19 +239,44 @@ pub fn diagnose<'a>(
 
     // The most recent copy of each chunk found outside the addresses that work.
     let mut strays: BTreeMap<usize, Stray> = BTreeMap::new();
+    let mut undated = BTreeSet::new();
     let found = region.strays(&used, external);
-    for stray in found.complete {
-        let index = stray.pos.index();
-        if strays.get(&index).is_none_or(|known| stray.last_update >= known.last_update) {
-            strays.insert(index, stray);
-        }
+    if wiped && found.foreign > 0 {
+        // A repair would throw away all that only a mod can read.
+        diagnosis.report.stays = true;
+        return diagnosis;
     }
+    for stray in found.complete.into_iter().chain(outside.into_values()) {
+        let index = stray.pos.index();
+        if let Some(known) = strays.get(&index) {
+            if stray.last_update < known.last_update {
+                continue;
+            }
+            if stray.last_update == known.last_update && stray.stored != known.stored {
+                undated.insert(index);
+            } else {
+                undated.remove(&index);
+            }
+        }
+        strays.insert(index, stray);
+    }
+    // The game never blanks a sector: something was lost there. When no address says
+    // what, it may be the last save of any chunk that lost its own.
+    let owned: Vec<_> = broken
+        .iter()
+        .filter(|(_, fault)| !fault.as_ref().is_none_or(Fault::in_header))
+        .filter_map(|(index, _)| region.address(*index))
+        .collect();
+    let hole = found
+        .blank
+        .iter()
+        .any(|sector| !owned.iter().any(|(start, count)| (*start..start + count).contains(sector)));
     let mut rubble: BTreeMap<usize, usize> = BTreeMap::new();
     if diagnosis.report.fault.is_some() {
         for index in (0..CHUNKS).filter(|index| !diagnosis.present.contains(*index)) {
             // The second half of the header dates every chunk that was there.
             let dated = wiped && region.kind == Kind::Terrain && region.timestamp(index) != 0;
-            if saved(index) || dated {
+            if saved.contains(&index) || dated {
                 broken.insert(index, None);
             }
         }
@@ -240,8 +285,37 @@ pub fn diagnose<'a>(
             rubble.insert(pos.index(), sector);
         }
     }
+    // The address of a misplaced chunk gives away the one that its own place lost.
+    let mut misplaced = Vec::new();
+    for (index, fault) in &broken {
+        if let Some(Fault::Misplaced { belongs }) = fault {
+            misplaced.push((*index, *belongs));
+        }
+    }
+    for (index, belongs) in &misplaced {
+        let home = belongs.index();
+        let Some(stray) = strays.get(&home).filter(|_| belongs.region() == region.pos) else {
+            continue;
+        };
+        match diagnosis.facts.get(&home) {
+            // Its own place has an older save.
+            Some(facts)
+                if stray.last_update > facts.last_update
+                    && region.address(*index).is_some_and(|(sector, _)| sector == stray.sector) =>
+            {
+                diagnosis.facts.remove(&home);
+                diagnosis.kept.remove(&home);
+                broken.insert(home, None);
+            }
+            None if !diagnosis.present.contains(home) => {
+                broken.insert(home, None);
+            }
+            _ => {}
+        }
+    }
+    diagnosis.report.healthy = diagnosis.facts.len();
     for (index, stray) in &strays {
-        if diagnosis.present.contains(*index) {
+        if diagnosis.present.contains(*index) || broken.contains_key(index) {
             continue;
         }
         if options.resurrect || wiped {
@@ -253,33 +327,47 @@ pub fn diagnose<'a>(
 
     let version = diagnosis.facts.values().find_map(|facts| facts.data_version);
     let chooser = Chooser { region, external, backups, options, version };
-    let mut misplaced = Vec::new();
-    let mut queue: Vec<(usize, Option<Fault>)> = broken.into_iter().collect();
-    while let Some((index, fault)) = queue.pop() {
-        let choice =
-            chooser.choose(index, fault.as_ref(), strays.remove(&index), rubble.get(&index).copied());
+    for (index, fault) in broken {
+        let stray = strays.remove(&index).map(|stray| {
+            // Addresses only lead to last saves, even those in the wrong slot.
+            let live = misplaced
+                .iter()
+                .filter_map(|(slot, _)| region.address(*slot))
+                .any(|(sector, _)| sector == stray.sector);
+            let last = !undated.contains(&index) && (live || !hole);
+            (stray, last)
+        });
+        let choice = chooser.choose(index, fault.as_ref(), stray, rubble.get(&index).copied());
         let chunk = region.pos.chunk(index);
         if choice.fix.is_none() && region.header_cut() {
             continue;
-        }
-        if let Some(Fault::Misplaced { belongs }) = &fault {
-            misplaced.push((index, *belongs));
-            // It gives away the missing address of the chunk that sits here. When
-            // there is nothing else to put here, better leave it: see below.
-            let home = belongs.index();
-            if choice.fix.is_some()
-                && let Some(at) = diagnosis.report.unlisted.iter().position(|pos| pos == belongs)
-            {
-                diagnosis.report.unlisted.remove(at);
-                queue.push((home, None));
-            }
         }
         let Choice { remedy, fix, older } = choice;
         diagnosis.report.problems.push(Problem { chunk, fault, remedy, older });
         diagnosis.fixes.extend(fix.map(|stored| (index, stored)));
     }
+    for pos in &diagnosis.report.unlisted {
+        diagnosis.loose.extend(strays.remove(&pos.index()).map(|stray| stray.stored));
+    }
     diagnosis.settle(&misplaced, external);
     diagnosis
+}
+
+/// What the `.mcc` file of a chunk holds, without the label that goes with it.
+fn unlabelled<'a>(region: &Region, index: usize, external: &External) -> Option<Stray<'a>> {
+    let pos = region.pos.chunk(index);
+    let data = external(pos)?;
+    [codec::ZLIB, codec::LZ4, codec::GZIP, codec::NONE].into_iter().find_map(|scheme| {
+        let decoded = codec::decode(scheme, &data).filter(|decoded| decoded.clean)?;
+        let facts = Facts::read(&decoded.data, region.kind).ok()?;
+        let stored = Stored { scheme, data: data.clone().into(), external: true };
+        (facts.has_content && facts.pos == Some(pos)).then_some(Stray {
+            pos,
+            sector: 0,
+            stored,
+            last_update: facts.last_update,
+        })
+    })
 }
 
 /// Whether a type of compression that does not exist is only a damaged label.
@@ -311,6 +399,8 @@ struct Candidate<'a> {
     last_update: Option<i64>,
     /// In seconds since 1970, from the header of its file.
     saved: Option<u32>,
+    /// No block and no chest is missing, so an older copy is worth less.
+    solid: bool,
 }
 
 impl Candidate<'_> {
@@ -333,6 +423,9 @@ impl Candidate<'_> {
     }
 }
 
+/// No region file is that long: an address beyond it was never right.
+const LARGEST: usize = 2 << 30;
+
 struct Chooser<'c, 'a> {
     region: Region<'a>,
     external: &'c External<'c>,
@@ -342,12 +435,13 @@ struct Chooser<'c, 'a> {
 }
 
 impl<'a> Chooser<'_, 'a> {
+    /// `stray` comes with whether it is the last of the copies found in the file.
     /// `rubble` is the sector of a damaged chunk that no address leads to.
     fn choose(
         &self,
         index: usize,
         fault: Option<&Fault>,
-        stray: Option<Stray<'a>>,
+        stray: Option<(Stray<'a>, bool)>,
         rubble: Option<usize>,
     ) -> Choice<'a> {
         let Self { region, external, options, .. } = self;
@@ -357,8 +451,12 @@ impl<'a> Chooser<'_, 'a> {
             Some(Fault::Misplaced { .. }) => None,
             Some(_) => region.address(index).map(|(sector, _)| sector),
         };
-        let mut own =
-            sector.and_then(|sector| reread(region, index, sector, external, options.salvage, self.version));
+        let mut own = sector
+            .and_then(|sector| reread(region, index, sector, external, options.salvage, self.version))
+            .or_else(|| {
+                let data = external(region.pos.chunk(index)).filter(|_| stray.is_none())?;
+                reread_as(region, index, &data, &[], options.salvage, self.version)
+            });
         let saved = date(region, index);
         if let Some(own) = own.take_if(|own| own.remedy == Remedy::Found) {
             return Choice { remedy: own.remedy, fix: Some(own.stored), older: None };
@@ -367,13 +465,20 @@ impl<'a> Chooser<'_, 'a> {
             own.saved = saved;
         }
 
-        // Its address was wrong, or the chunk itself: then this is an older save.
-        let lost_address = fault.is_none_or(Fault::in_header);
-        let stray = stray.map(|stray| Candidate {
-            remedy: if lost_address && own.is_none() { Remedy::Found } else { Remedy::Earlier },
-            stored: stray.stored,
-            last_update: stray.last_update,
-            saved: None,
+        // Its address was wrong, or the chunk itself: then this is an older save. So it
+        // is, most of the time, when the file was cut: the last saves are at the end.
+        let cut = fault == Some(&Fault::PastEnd)
+            && region.address(index).is_some_and(|(sector, _)| sector < LARGEST / SECTOR);
+        let lost_address = fault.is_none_or(Fault::in_header) && !cut;
+        let stray = stray.map(|(stray, last)| {
+            let sure = lost_address && last && own.is_none() && rubble.is_none();
+            Candidate {
+                remedy: if sure || stray.stored.external { Remedy::Found } else { Remedy::Earlier },
+                stored: stray.stored,
+                last_update: stray.last_update,
+                saved: None,
+                solid: true,
+            }
         });
         let copies = self.backups.iter().enumerate().filter_map(|(number, backup)| {
             match backup.region.look(index, backup.external)? {
@@ -382,6 +487,7 @@ impl<'a> Chooser<'_, 'a> {
                     stored,
                     last_update: facts.last_update,
                     saved: date(&backup.region, index),
+                    solid: true,
                 }),
                 _ => None,
             }
@@ -392,10 +498,9 @@ impl<'a> Chooser<'_, 'a> {
             if better { copy } else { best }
         });
 
-        // With everything still there, only a later save is worth more.
-        let intact = matches!(own, Some(Candidate { remedy: Remedy::Partial { whole: true, .. }, .. }));
+        // With every block still there, only a later save is worth more.
         let copy =
-            copy.filter(|copy| !intact || own.as_ref().is_some_and(|own| own.newer(copy) == Some(false)));
+            copy.filter(|copy| own.as_ref().is_none_or(|own| !own.solid || own.newer(copy) == Some(false)));
         let last_update = own.as_ref().and_then(|own| own.last_update);
         match copy.or(own) {
             Some(best) => {
@@ -429,11 +534,21 @@ fn reread(
     let scheme = room[4];
     let outside = if scheme & EXTERNAL != 0 { external(chunk) } else { None };
     let data = outside.as_deref().unwrap_or(&room[5..]);
-    let schemes = [scheme & !EXTERNAL, codec::ZLIB, codec::LZ4, codec::GZIP, codec::NONE];
-    for (i, scheme) in schemes.iter().enumerate() {
-        if schemes[..i].contains(scheme) {
-            continue;
-        }
+    reread_as(region, index, data, &[scheme & !EXTERNAL], partial, version)
+}
+
+/// Same, from the compressed data alone. `first` is the likely compression.
+fn reread_as(
+    region: &Region,
+    index: usize,
+    data: &[u8],
+    first: &[u8],
+    partial: bool,
+    version: Option<i32>,
+) -> Option<Candidate<'static>> {
+    let chunk = region.pos.chunk(index);
+    let others = [codec::ZLIB, codec::LZ4, codec::GZIP, codec::NONE];
+    for scheme in first.iter().chain(others.iter().filter(|scheme| !first.contains(scheme))) {
         let decoded = if *scheme == codec::NONE { bare(data) } else { codec::decode(*scheme, data) };
         let Some(decoded) = decoded.filter(|decoded| !decoded.data.is_empty()) else {
             continue;
@@ -449,14 +564,21 @@ fn reread(
                 stored: Stored::compress(&decoded.data),
                 last_update: facts.last_update,
                 saved: None,
+                solid: true,
             });
         }
         if partial && let Some(saved) = salvage(&decoded.data, region.kind, chunk, version) {
             return Some(Candidate {
-                remedy: Remedy::Partial { kept: saved.kept, out_of: saved.out_of, whole: saved.whole },
+                remedy: Remedy::Partial {
+                    kept: saved.kept,
+                    out_of: saved.out_of,
+                    chests: saved.chests,
+                    whole: saved.whole,
+                },
                 stored: Stored::compress(&saved.nbt),
                 last_update: saved.last_update,
                 saved: None,
+                solid: saved.chests || saved.whole,
             });
         }
     }
@@ -492,8 +614,13 @@ fn renamed(
     votes.into_iter().find(|(_, votes)| votes * 2 > readable).map(|(from, _)| from)
 }
 
+fn last_update(stored: &Stored, kind: Kind) -> Option<i64> {
+    let decoded = codec::decode(stored.scheme, &stored.data)?;
+    Facts::read(&decoded.data, kind).ok()?.last_update
+}
+
 /// The sectors a chunk really takes.
-fn extent(region: &Region, index: usize, stored: &Stored) -> Option<(usize, usize)> {
+pub(crate) fn extent(region: &Region, index: usize, stored: &Stored) -> Option<(usize, usize)> {
     region.address(index).map(|(sector, _)| (sector, stored.sectors()))
 }
 
@@ -504,40 +631,59 @@ fn wasted(region: &Region, used: &[(usize, usize)]) -> usize {
 
 impl<'a> Diagnosis<'a> {
     /// Decides on the misplaced chunks, once it is known what became of the others.
-    fn settle(&mut self, misplaced: &[(usize, ChunkPos)], external: &External) {
-        self.report.problems.sort_by_key(|problem| problem.chunk.index());
-        self.report.unlisted.sort_by_key(|pos| pos.index());
+    fn settle(&mut self, misplaced: &[(usize, ChunkPos)], external: &External<'_>) {
         for (index, belongs) in misplaced {
             let Some(Ok(stored)) = self.region.stored(*index, external) else {
                 continue;
             };
-            // The slot may already have its own chunk back.
-            let taken = self.fixes.contains_key(index);
             let home = belongs.index();
-            let free = match self.kept.get(&home).or(self.fixes.get(&home)) {
-                Some(there) => *there == stored,
-                None => misplaced.iter().all(|(slot, _)| *slot != home),
-            };
-            let remedy = if belongs.region() == self.region.pos && free {
-                self.fixes.entry(home).or_insert(stored);
-                self.report.unlisted.retain(|pos| pos != belongs);
-                Remedy::Moved
-            } else if taken {
-                continue;
-            } else {
-                self.kept.insert(*index, stored);
-                Remedy::Left
-            };
+            let here = belongs.region() == self.region.pos;
+            let at_home = self.fixes.get(&home).or(self.kept.get(&home)).filter(|_| here);
+            let is_home = at_home == Some(&stored);
+            // Of a chunk that has a later save at its own place, this is only an old copy.
+            let saved = |stored: &Stored| last_update(stored, self.region.kind);
+            let is_old = !is_home
+                && at_home.and_then(saved).zip(saved(&stored)).is_some_and(|(home, this)| home > this);
             let chunk = self.region.pos.chunk(*index);
-            for problem in self.report.problems.iter_mut().filter(|problem| !taken && problem.chunk == chunk)
-            {
-                problem.remedy = remedy.clone();
+            let told = |report: &Report, pos: ChunkPos| report.problems.iter().position(|p| p.chunk == pos);
+            // The slot may have its own chunk back already.
+            match (self.fixes.contains_key(index), is_home || is_old) {
+                (true, _) if is_home => {}
+                (true, _) => self.loose.push(stored),
+                (false, true) => {
+                    self.loose.extend(is_old.then_some(stored));
+                    // A slot that never had a chunk has no date either. Otherwise the
+                    // chunk that was here is lost, as the report already says.
+                    let never = self.region.timestamp(*index) == 0 && self.region.timestamp(home) != 0;
+                    let Some(at) = told(&self.report, chunk).filter(|_| never) else {
+                        continue;
+                    };
+                    if told(&self.report, *belongs).is_some() {
+                        self.report.problems.remove(at);
+                    } else {
+                        self.report.problems[at].remedy = Remedy::Moved;
+                    }
+                }
+                (false, false) => {
+                    self.kept.insert(*index, stored);
+                    if let Some(at) = told(&self.report, chunk) {
+                        self.report.problems[at].remedy = Remedy::Left;
+                    }
+                }
             }
         }
         let nothing = self.kept.is_empty() && self.fixes.is_empty();
         let whole_file = !matches!(self.report.fault, None | Some(FileFault::Renamed { .. }));
         self.report.stays = self.report.problems.iter().any(|problem| problem.remedy == Remedy::Left)
             || (whole_file && nothing && self.region.kind != Kind::Poi);
+    }
+
+    /// Chunks that a smaller version of the file must still hold, although nothing
+    /// lists them. The game drops the last animals of a place in the same way, so
+    /// that says little in an `entities` file, unless the whole list is gone.
+    pub fn loose(&self) -> &[ChunkPos] {
+        let normal = self.region.kind != Kind::Terrain && !self.present.is_empty();
+        if normal { &[] } else { &self.report.unlisted }
     }
 
     /// Writes the region again, repaired. `None` when there is nothing to do.
@@ -556,6 +702,7 @@ impl<'a> Diagnosis<'a> {
         for (index, stored) in self.kept.into_iter().chain(self.fixes) {
             builder.set(index, stored, self.region.timestamp(index));
         }
+        self.loose.into_iter().for_each(|stored| builder.set_loose(stored));
         Some(builder.build())
     }
 }

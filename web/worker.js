@@ -42,8 +42,8 @@ const tasks = {
   /** The files that say what a slim must keep in a dimension. */
   lists: ({ dimension }) => ({ forced: engine.forced_chunk_paths(dimension), structures: engine.old_structure_paths(dimension) }),
   seedPath: () => engine.seed_path(),
-  doubt: ({ dimension, summaries }) => JSON.parse(engine.doubt(dimension, JSON.stringify(summaries))),
-  dat: async ({ file, strict }) => engine.dat_fault(await read(file), strict),
+  doubt: ({ dimension, summaries, level }) => JSON.parse(engine.doubt(dimension, JSON.stringify(summaries), level)),
+  dat: async ({ file, strict }) => JSON.parse(engine.dat_fault(await read(file), strict)),
   plan: ({ summaries, chunks, options }) =>
     JSON.parse(engine.plan(JSON.stringify(summaries), JSON.stringify(chunks), JSON.stringify(options))),
 
@@ -58,7 +58,7 @@ const tasks = {
 
   /** The files to write, the region file first, and those to drop. Nothing when it is fine as it is. */
   repair: async ({ region, options }) => written(region, (job) => job.repair(JSON.stringify(options))),
-  trim: async ({ region, remove }) => written(region, (job) => job.trim(JSON.stringify(remove))),
+  trim: async ({ region, remove, loose }) => written(region, (job) => job.trim(JSON.stringify(remove ?? null), JSON.stringify(loose))),
 
   /** A file that goes to the zip unchanged. */
   async checksum({ file }) {

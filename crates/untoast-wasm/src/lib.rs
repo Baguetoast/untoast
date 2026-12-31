@@ -10,7 +10,7 @@ use untoast_core::region::{Built, Region};
 use untoast_core::repair::{Backup, Diagnosis, Options, Report, diagnose};
 use untoast_core::slim::{self, Doubt, Summary, Tally, cared_for};
 use untoast_core::world::{self, Item, dimension_name, is_overworld, region_path};
-use untoast_core::{ChunkPos, RegionPos, dat, pos::ChunkSet};
+use untoast_core::{ChunkPos, RegionPos, dat, dat::DatFault, pos::ChunkSet};
 use wasm_bindgen::prelude::*;
 
 type Failure = String;
@@ -78,9 +78,10 @@ pub fn level(bytes: &[u8]) -> Result<String, Failure> {
         version: Option<String>,
         /// As text: JavaScript would round it.
         seed: Option<String>,
+        played: Option<i64>,
     }
-    let dat::Level { name, version, seed, .. } = read_level(bytes)?;
-    json(&Shown { name, version, seed: seed.map(|seed| seed.to_string()) })
+    let dat::Level { name, version, seed, played, .. } = read_level(bytes)?;
+    json(&Shown { name, version, seed: seed.map(|seed| seed.to_string()), played })
 }
 
 /// The seed, from the file that holds it since 26.1.
@@ -101,11 +102,17 @@ pub fn spawn_chunks(bytes: &[u8], dimension: &str) -> Result<String, Failure> {
     json(&read_level(bytes)?.spawn_chunks(dimension))
 }
 
-/// Says what is wrong with a `.dat` file, or nothing.
+/// Says what is wrong with a `.dat` file, or `null`.
 #[wasm_bindgen]
-pub fn dat_fault(bytes: &[u8], strict: bool) -> Option<String> {
+pub fn dat_fault(bytes: &[u8], strict: bool) -> Result<String, Failure> {
+    #[derive(Serialize)]
+    struct Shown {
+        text: String,
+        /// It may be fine, but nobody looked.
+        unchecked: bool,
+    }
     let fault = if strict { dat::read(bytes).err() } else { dat::check_loosely(bytes).err() };
-    fault.map(|fault| fault.to_string())
+    json(&fault.map(|fault| Shown { text: fault.to_string(), unchecked: fault == DatFault::TooBig }))
 }
 
 /// Where a dimension keeps its list of force-loaded chunks.
@@ -132,10 +139,11 @@ pub fn old_structures(bytes: &[u8]) -> Result<String, Failure> {
     json(&dat::old_structures(&nbt).map_err(|e| e.to_string())?)
 }
 
-/// Why a dimension is better left alone, or `null`.
+/// Why a dimension is better left alone, or `null`. `level` tells whether there is a
+/// `level.dat` that can be read.
 #[wasm_bindgen]
-pub fn doubt(dimension: &str, summaries: &str) -> Result<String, Failure> {
-    json(&Doubt::about(dimension, &parse::<Vec<Summary>>(summaries)?))
+pub fn doubt(dimension: &str, summaries: &str, level: bool) -> Result<String, Failure> {
+    json(&Doubt::about(dimension, &parse::<Vec<Summary>>(summaries)?, level))
 }
 
 /// Decides what goes in one dimension.
@@ -174,15 +182,23 @@ pub struct Job {
 }
 
 #[derive(Serialize)]
+struct Told {
+    text: String,
+    maybe_older: bool,
+}
+
+#[derive(Serialize)]
 struct Looked<'a> {
     report: &'a Report,
     /// The problems of the report, in words.
-    problems: Vec<String>,
+    problems: Vec<Told>,
     damaged: bool,
     /// Terrain only: what `plan` wants.
     summary: Option<Summary>,
     /// Entities only: chunks where a named or tamed animal lives.
     cared_for: Vec<ChunkPos>,
+    /// Listed nowhere, but `trim` must keep them.
+    loose: &'a [ChunkPos],
     /// Room taken by each chunk, in sectors.
     sectors: Vec<u32>,
 }
@@ -229,7 +245,12 @@ impl Job {
         self.with(parse(options)?, |diagnosis| {
             let region = Region::new(&self.copies[0].bytes, self.pos, self.kind);
             json(&Looked {
-                problems: diagnosis.report.problems.iter().map(ToString::to_string).collect(),
+                problems: diagnosis
+                    .report
+                    .problems
+                    .iter()
+                    .map(|p| Told { text: p.to_string(), maybe_older: p.maybe_older() })
+                    .collect(),
                 damaged: diagnosis.report.is_damaged(),
                 summary: (self.kind == Kind::Terrain).then(|| Summary::new(&diagnosis, self.pos)),
                 cared_for: if self.kind == Kind::Entities {
@@ -237,6 +258,7 @@ impl Job {
                 } else {
                     Vec::new()
                 },
+                loose: diagnosis.loose(),
                 sectors: (0..CHUNKS)
                     .map(|i| region.address(i).map_or(0, |(_, count)| count as u32))
                     .collect(),
@@ -250,18 +272,20 @@ impl Job {
         Ok(self.with(parse(options)?, |diagnosis| diagnosis.repair()).map(|built| self.output(built)))
     }
 
-    /// The file without these chunks, or nothing when that saves no room.
-    pub fn trim(&self, remove: &str) -> Result<Option<Output>, Failure> {
+    /// The file without these chunks (`null` for none), and without holes. Nothing
+    /// when that saves no room.
+    pub fn trim(&self, remove: &str, loose: &str) -> Result<Option<Output>, Failure> {
         let copy = &self.copies[0];
         let external = |pos: ChunkPos| copy.external.get(&pos).cloned();
         let region = Region::new(&copy.bytes, self.pos, self.kind);
         if copy.bytes.is_empty() || region.header_cut() {
             return Ok(None);
         }
-        let remove: ChunkSet = parse(remove)?;
+        let remove = parse::<Option<ChunkSet>>(remove)?.unwrap_or_default();
+        let loose: Vec<ChunkPos> = parse(loose)?;
         let gone = remove.iter().filter(|index| region.is_external(*index)).map(|index| self.path(index));
         let gone = gone.collect();
-        let built = slim::trim(region, &external, &remove);
+        let built = slim::trim(region, &external, &remove, &loose);
         let smaller = built.bytes.len() < copy.bytes.len();
         Ok(smaller.then(|| Output { gone, ..self.output(built) }))
     }

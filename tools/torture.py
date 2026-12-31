@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Damages copies of a real world at random, repairs them with untoast, and
-checks the result with a reader that shares no code with it.
+"""Damages copies of a real world at random, repairs then slims them with untoast,
+and checks the result with a reader that shares no code with it.
 
     cargo build --release
     python3 tools/torture.py path/to/a/healthy/world --runs 200
 
 A run fails when untoast crashes, when a chunk that nobody touched is lost or
-changed, when the repaired file is not a valid region file, or when damage is
-left without being told. Needs Python 3.9, and a world without LZ4 or .mcc.
+changed, when any other one is without a word, when a file is not a valid region
+file any more, or when a slim removes a chunk where somebody went. One run in
+three has the healthy world as a backup: then nothing may be lost. Needs Python
+3.9, and a world without LZ4 or .mcc.
 """
 
 import argparse
@@ -26,7 +28,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SECTOR = 4096
-KINDS = ["flip", "zero", "address", "cut", "noise", "times", "swap", "header"]
+KINDS = ["flip", "zero", "address", "cut", "noise", "times", "swap", "header", "double"]
+# What untoast says of a chunk that will not be what it was.
+CHANGED = {"lost", "partial", "earlier", "backup", "rebuilt"}
 
 
 def check_nbt(data):
@@ -128,12 +132,30 @@ def damage(data, kind, rng):
         elif kind == "swap":
             a, b = (slice(slot, slot + 4) for slot in slots)
             data[a], data[b] = data[b], data[a]
+        elif kind == "double":
+            # An address written over another one, often with the chunk that was there.
+            some = [slot for slot in range(0, SECTOR, 4) if any(data[slot : slot + 4])]
+            to, by = rng.choice(some), rng.choice(some)
+            start, count = address(data, to // 4)
+            data[to : to + 4] = data[by : by + 4]
+            if rng.random() < 0.5:
+                data[start * SECTOR : (start + count) * SECTOR] = bytes(count * SECTOR)
     if kind == "cut":
         data = data[: rng.randrange(5000, len(data))]
     elif kind == "header":
         blank = SECTOR * rng.randint(1, 2)
         data[:blank] = bytes(blank)
     return bytes(data)
+
+
+def slots(chunks):
+    """Where chunks are in their region file: index -> what goes with it."""
+    return {chunk["x"] % 32 + chunk["z"] % 32 * 32: told for chunk, told in chunks}
+
+
+def visited(content):
+    at = content.find(b"InhabitedTime")
+    return at >= 0 and any(content[at + 13 : at + 21])
 
 
 def untoast(program, *args):
@@ -164,10 +186,13 @@ def run(program, healthy, seed):
 
     failures = []
     count = {"same": 0, "changed": 0, "lost": 0}
-    repair = untoast(program, "repair", world, "--apply", "--json")
+    backup = ["--backup", healthy] if rng.random() < 1 / 3 else []
+    broken = {name: (world / name).read_bytes().ljust(2 * SECTOR, b"\0") for name in originals}
+    repair = untoast(program, "repair", world, "--apply", "--json", *backup)
     if repair.returncode not in (0, 1):
         return seed, [f"exit code {repair.returncode}: {repair.stderr[-500:]}"], count, kinds
-    left_alone = {region["path"] for region in json.loads(repair.stdout)[0]["regions"] if region["stays"]}
+    regions = {region["path"]: region for region in json.loads(repair.stdout)[0]["regions"]}
+    left_alone = {path for path, region in regions.items() if region["stays"]}
     if (repair.returncode == 1) != bool(left_alone):
         failures.append(f"exit code {repair.returncode}, but {left_alone or 'nothing'} is left")
     check = untoast(program, "check", world, "--json")
@@ -175,14 +200,19 @@ def run(program, healthy, seed):
         if (region["problems"] or region["fault"]) and region["path"] not in left_alone:
             failures.append(f"{region['path']} is still damaged")
 
+    repaired = {}
     for name, chunks in before.items():
         path = world / name
+        region = regions[name.as_posix()]
+        told = slots(((problem["chunk"], problem["remedy"]) for problem in region["problems"]))
+        told.update(slots(((chunk, "unlisted") for chunk in region["unlisted"])))
         try:
             after = read(path) if path.exists() else {}
         except Exception as error:
             if name.as_posix() not in left_alone:
                 failures.append(f"{name}: {error!r}")
             continue
+        repaired[name] = after
         for index, content in chunks.items():
             if after.get(index) == content:
                 count["same"] += 1
@@ -190,12 +220,39 @@ def run(program, healthy, seed):
             count["changed" if index in after else "lost"] += 1
             if index in intact[name]:
                 failures.append(f"{name}: chunk {index} was fine, and is not any more")
+            # Without an address nor anything to read, there is nothing to tell.
+            nowhere = address(broken[name], index) == (0, 0) and index not in told
+            honest = told.get(index) in CHANGED or index not in after and told.get(index) == "unlisted"
+            # The game makes these files again, so one word is enough for all of it.
+            honest |= region["kind"] == "poi" and bool(region["fault"])
+            if name.as_posix() not in left_alone and not honest and not nowhere:
+                failures.append(f"{name}: chunk {index} is not what it was, but was told {told.get(index)}")
+            if backup and index not in after and told.get(index) == "lost":
+                failures.append(f"{name}: chunk {index} is lost, but the backup had it")
             if index in after:
                 try:
                     check_nbt(after[index])
                 except ValueError as error:
                     failures.append(f"{name}: chunk {index}: {error}")
         failures += [f"{name}: chunk {index} came from nowhere" for index in after.keys() - chunks.keys()]
+
+    # A slim only removes, and never where somebody went.
+    slim = untoast(program, "slim", world, "--apply", "--no-undo")
+    if slim.returncode not in (0, 1):
+        failures.append(f"slim: exit code {slim.returncode}: {slim.stderr[-500:]}")
+    for name, chunks in repaired.items():
+        path = world / name
+        try:
+            after = read(path) if path.exists() else {}
+        except Exception as error:
+            if name.as_posix() not in left_alone:
+                failures.append(f"{name}, slimmed: {error!r}")
+            continue
+        for index, content in chunks.items():
+            if index in after and after[index] != content:
+                failures.append(f"{name}: a slim changed chunk {index}")
+            if index not in after and path.parent.name == "region" and visited(content):
+                failures.append(f"{name}: a slim removed chunk {index}, where somebody went")
     if not failures:
         shutil.rmtree(folder)
     else:

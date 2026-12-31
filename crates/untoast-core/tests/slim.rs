@@ -97,6 +97,32 @@ fn the_margin_does_not_cut_a_structure_either() {
 }
 
 #[test]
+fn chunks_that_nothing_lists_stay_in_the_file() {
+    let mut bytes = region(&[(3, 7)], |c| c);
+    bytes[..40 * 4].fill(0);
+    let diagnosis =
+        diagnose(Region::new(&bytes, ORIGIN, Kind::Terrain), NO_EXTERNAL, &[], repair::Options::default());
+    let loose = diagnosis.loose().to_vec();
+    assert_eq!(loose.len(), 40);
+    let plan = plan(&[Summary::new(&diagnosis, ORIGIN)], &[], &options(0));
+    let trimmed =
+        trim(Region::new(&bytes, ORIGIN, Kind::Terrain), NO_EXTERNAL, &plan.remove[&ORIGIN], &loose).bytes;
+    let after =
+        diagnose(Region::new(&trimmed, ORIGIN, Kind::Terrain), NO_EXTERNAL, &[], repair::Options::default());
+    assert_eq!((after.report.healthy, after.report.unlisted), (1, loose));
+
+    // Animals come and go: only a list with nothing left in it is suspicious.
+    let cow = |x| (ChunkPos::new(x, 0), testkit::entities(ChunkPos::new(x, 0), None));
+    let mut bytes = testkit::file(ORIGIN, [cow(0), cow(1)]);
+    for (blank, expected) in [(4, 0), (8, 2)] {
+        bytes[..blank].fill(0);
+        let region = Region::new(&bytes, ORIGIN, Kind::Entities);
+        let diagnosis = diagnose(region, NO_EXTERNAL, &[], repair::Options::default());
+        assert_eq!(diagnosis.loose().len(), expected);
+    }
+}
+
+#[test]
 fn a_file_full_of_structures_is_planned_quickly() {
     // Each one touches the next, and is as wide as they get.
     let structures = (0..200_000).map(|i| {
@@ -141,9 +167,11 @@ fn structures_from_old_worlds_count_too() {
 fn some_dimensions_are_better_left_alone() {
     let visited = [summary(&region(&[(1, 1)], |c| c), ORIGIN)];
     let not = [summary(&region(&[], |c| c), ORIGIN)];
-    assert_eq!(Doubt::about("", &visited), None);
-    assert_eq!(Doubt::about("DIM1", &not), Some(Doubt::Unvisited));
-    assert_eq!(Doubt::about("dimensions/ae2/spatial_storage", &visited), Some(Doubt::Modded));
+    assert_eq!(Doubt::about("", &visited, true), None);
+    assert_eq!(Doubt::about("DIM1", &not, true), Some(Doubt::Unvisited));
+    assert_eq!(Doubt::about("", &visited, false), Some(Doubt::NoSpawn));
+    assert_eq!(Doubt::about("DIM1", &visited, false), None, "the spawn is not there");
+    assert_eq!(Doubt::about("dimensions/ae2/spatial_storage", &visited, true), Some(Doubt::Modded));
 }
 
 #[test]
@@ -187,7 +215,7 @@ fn trimming_keeps_the_rest_byte_for_byte() {
     let bytes = region(&[(3, 3), (4, 3)], |c| c);
     let plan = plan(&[summary(&bytes, ORIGIN)], &[], &options(0));
     let region = Region::new(&bytes, ORIGIN, Kind::Terrain);
-    let trimmed = trim(region, NO_EXTERNAL, &plan.remove[&ORIGIN]).bytes;
+    let trimmed = trim(region, NO_EXTERNAL, &plan.remove[&ORIGIN], &[]).bytes;
     let seen = |x| Chunk { sections: 1, ..Chunk::new(x, 3).inhabited(100) };
     assert_eq!(trimmed, testkit::terrain(&[seen(3), seen(4)]));
 }
@@ -213,7 +241,7 @@ fn entities_leave_with_their_chunk_but_pets_keep_theirs() {
 
     let plan = plan(&[summary(&region(&[], |c| c), ORIGIN)], &pets, &options(0));
     assert!(!removed(&plan, 8, 8));
-    let trimmed = trim(entities, NO_EXTERNAL, &plan.remove[&ORIGIN]).bytes;
+    let trimmed = trim(entities, NO_EXTERNAL, &plan.remove[&ORIGIN], &[]).bytes;
     assert_eq!(trimmed, testkit::file(ORIGIN, [(pet, testkit::entities(pet, Some("Rex")))]));
 }
 
@@ -222,6 +250,8 @@ fn an_emptied_region_becomes_an_empty_file() {
     let bytes = region(&[], |c| c);
     let plan = slim::plan(&[summary(&bytes, ORIGIN)], &[], &options(2));
     assert!(
-        trim(Region::new(&bytes, ORIGIN, Kind::Terrain), NO_EXTERNAL, &plan.remove[&ORIGIN]).bytes.is_empty()
+        trim(Region::new(&bytes, ORIGIN, Kind::Terrain), NO_EXTERNAL, &plan.remove[&ORIGIN], &[])
+            .bytes
+            .is_empty()
     );
 }

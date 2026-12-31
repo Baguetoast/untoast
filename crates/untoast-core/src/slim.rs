@@ -8,15 +8,15 @@
 //! borders. So a margin of untouched chunks is kept around everything else, and a
 //! structure is kept whole as soon as part of it is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::Area;
 use crate::pos::{CHUNKS, ChunkPos, ChunkSet, RegionPos};
-use crate::region::{Builder, Built, External, Region};
-use crate::repair::{Diagnosis, FileFault};
-use crate::world::is_vanilla;
+use crate::region::{Builder, Built, External, Region, Stray};
+use crate::repair::{Diagnosis, FileFault, extent};
+use crate::world::{is_overworld, is_vanilla};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -103,12 +103,18 @@ pub enum Doubt {
     Modded,
     /// Nobody ever went there: it may be a map made in an editor.
     Unvisited,
+    /// `level.dat` cannot be read, and it says where the spawn is.
+    NoSpawn,
 }
 
 impl Doubt {
-    pub fn about(dimension: &str, terrain: &[Summary]) -> Option<Self> {
+    /// `level` tells whether there is a `level.dat` that can be read.
+    pub fn about(dimension: &str, terrain: &[Summary], level: bool) -> Option<Self> {
         if !is_vanilla(dimension) {
             return Some(Self::Modded);
+        }
+        if !level && is_overworld(dimension) {
+            return Some(Self::NoSpawn);
         }
         let visited = terrain.iter().any(|summary| summary.inhabited.iter().any(|ticks| *ticks > 0));
         (!visited).then_some(Self::Unvisited)
@@ -259,13 +265,31 @@ fn contains(keep: &HashMap<RegionPos, ChunkSet>, pos: ChunkPos) -> bool {
 /// years of saving left in it. Works for all three kinds: a chunk that goes must
 /// take its entities and points of interest along, or they come back twice.
 ///
+/// `loose` names the chunks that stay in the file although nothing lists them, see
+/// [`Diagnosis::loose`].
+///
 /// Call it only on files that [`crate::repair::diagnose`] found healthy.
-pub fn trim(region: Region, external: &External, remove: &ChunkSet) -> Built {
+pub fn trim(region: Region, external: &External, remove: &ChunkSet, loose: &[ChunkPos]) -> Built {
     let mut builder = Builder::new(region.pos);
-    for index in (0..CHUNKS).filter(|index| !remove.contains(*index)) {
-        if let Some(Ok(stored)) = region.stored(index, external) {
+    let mut used = Vec::new();
+    for index in 0..CHUNKS {
+        let Some(Ok(stored)) = region.stored(index, external) else {
+            continue;
+        };
+        used.extend(extent(&region, index, &stored));
+        if !remove.contains(index) {
             builder.set(index, stored, region.timestamp(index));
         }
+    }
+    if !loose.is_empty() {
+        let mut last: BTreeMap<ChunkPos, Stray> = BTreeMap::new();
+        for stray in region.strays(&used, external).complete {
+            let newer = |known: &Stray| stray.last_update >= known.last_update;
+            if loose.contains(&stray.pos) && last.get(&stray.pos).is_none_or(newer) {
+                last.insert(stray.pos, stray);
+            }
+        }
+        last.into_values().for_each(|stray| builder.set_loose(stray.stored));
     }
     builder.build()
 }

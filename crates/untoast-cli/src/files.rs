@@ -1,7 +1,7 @@
 //! Finds worlds on disk and lists what is in them.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -50,6 +50,9 @@ pub struct World {
     pub links: Vec<String>,
     /// New versions that a run did not have the time to put in place.
     pub unfinished: Vec<String>,
+    /// The `.mcc` files. Nearly every chunk has none, and asking the disk each time
+    /// would be slow.
+    big: HashSet<String>,
 }
 
 /// A file that is there, but cannot be read or makes no sense.
@@ -68,6 +71,7 @@ impl World {
             size: 0,
             links: Vec::new(),
             unfinished: Vec::new(),
+            big: HashSet::new(),
         };
         world.walk("").with_context(|| format!("cannot read {}", world.root.path.display()))?;
         world.regions.sort_by_key(|file| std::cmp::Reverse(file.size));
@@ -90,6 +94,9 @@ impl World {
                     self.walk(&path)?;
                 }
                 continue;
+            }
+            if matches!(world::classify(&path), Some(Item::External { .. })) {
+                self.big.insert(path.clone());
             }
             if meta.is_symlink() {
                 let holds_chunks = |path: &str| {
@@ -144,15 +151,15 @@ impl World {
         !matches!(self.root.dir.symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
     }
 
-    pub fn level(&self) -> dat::Level {
+    /// `None` when neither `level.dat` nor its old copy can be read.
+    pub fn level(&self) -> Option<dat::Level> {
         let nbt = |name| dat::read(&disk::read(&self.root.dir, name).ok()?).ok();
         let mut level = ["level.dat", "level.dat_old"]
             .iter()
             .filter_map(|name| nbt(name))
-            .find_map(|nbt| dat::Level::read(&nbt).ok())
-            .unwrap_or_default();
+            .find_map(|nbt| dat::Level::read(&nbt).ok())?;
         level.seed = level.seed.or_else(|| dat::seed(&nbt(world::SEED)?).ok()?);
-        level
+        Some(level)
     }
 
     /// Reads the `.mcc` files that sit next to a region file.
@@ -202,6 +209,9 @@ pub struct Externals<'a> {
 impl Externals<'_> {
     pub fn get(&self, pos: ChunkPos) -> Option<Vec<u8>> {
         let path = world::region_path(&self.region.dimension, self.region.kind, &external_file_name(pos));
+        if !self.world.big.contains(&path) {
+            return None;
+        }
         match disk::read(&self.world.root.dir, &path) {
             Ok(bytes) => Some(bytes),
             Err(e) => {
@@ -222,6 +232,10 @@ impl Externals<'_> {
 /// 26.1 can still repair one that has moved to the new folders.
 pub struct BackupIndex {
     pub world: World,
+    /// Whether both worlds told their seed, and it is the same.
+    pub verified: bool,
+    /// When this copy was last played.
+    pub played: Option<i64>,
     regions: HashMap<(String, Kind, RegionPos), usize>,
 }
 
@@ -248,9 +262,9 @@ impl BackupIndex {
         }
         let world = World::open(worlds.remove(0))?;
         // The same place in another world holds something else.
-        if let (Some(ours), Some(theirs)) = (of.level().seed, world.level().seed)
-            && ours != theirs
-        {
+        let (ours, theirs) = (of.level().unwrap_or_default(), world.level().unwrap_or_default());
+        let verified = ours.seed.is_some() && ours.seed == theirs.seed;
+        if !verified && ours.seed.is_some() && theirs.seed.is_some() {
             bail!(
                 "{} is a backup of another world: it was not made from the same seed as {}",
                 world.root.path.display(),
@@ -270,7 +284,7 @@ impl BackupIndex {
             .enumerate()
             .map(|(i, file)| ((world::dimension_name(&file.dimension), file.kind, file.pos), i))
             .collect();
-        Ok(Some(Self { world, regions }))
+        Ok(Some(Self { world, verified, played: theirs.played, regions }))
     }
 
     pub fn region(&self, like: &RegionFile) -> Option<&RegionFile> {
@@ -334,7 +348,7 @@ pub fn find_worlds(path: &Path) -> Result<Vec<Spot>> {
     Ok(worlds)
 }
 
-fn is_world(dir: &Dir) -> bool {
+pub fn is_world(dir: &Dir) -> bool {
     ["level.dat", "level.dat_old", "region", "dimensions/minecraft/overworld/region"]
         .iter()
         .any(|name| dir.symlink_metadata(name).is_ok())

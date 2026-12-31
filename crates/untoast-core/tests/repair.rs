@@ -32,7 +32,7 @@ fn with_backups(bytes: &[u8], kind: Kind, backups: &[&[u8]]) -> (Report, Option<
 
 fn partial(remedy: &Remedy) -> (usize, usize, bool) {
     match remedy {
-        Remedy::Partial { kept, out_of, whole } => (*kept, *out_of, *whole),
+        Remedy::Partial { kept, out_of, whole, .. } => (*kept, *out_of, *whole),
         other => panic!("{other:?}"),
     }
 }
@@ -275,7 +275,7 @@ fn a_wrong_checksum_costs_nothing_that_can_be_read() {
     bytes[last] ^= 0xff;
     let found = report(&bytes);
     assert_eq!(found.problems[0].fault, Some(Fault::BadChecksum));
-    assert_eq!(found.problems[0].remedy, Remedy::Partial { kept: 24, out_of: 24, whole: true });
+    assert_eq!(found.problems[0].remedy, Remedy::Partial { kept: 24, out_of: 24, chests: true, whole: true });
     let fixed = repair(&bytes);
     assert_eq!(report(&fixed).healthy, 2);
     assert!(content(&fixed, 1).len() > content(&original, 1).len() - 100);
@@ -405,7 +405,8 @@ fn a_chunk_goes_back_to_its_own_place() {
     bytes.copy_within(4 * 4..5 * 4, 500 * 4);
     bytes[4 * 4..5 * 4].fill(0);
     let found = report(&bytes);
-    assert_eq!((found.problems.len(), &found.problems[0].remedy), (1, &Remedy::Moved));
+    let told: Vec<_> = found.problems.iter().map(|p| (p.chunk, &p.remedy)).collect();
+    assert_eq!(told, [(ChunkPos::new(4, 0), &Remedy::Found)], "there never was a chunk at 500");
     assert!(found.unlisted.is_empty() && !found.stays);
     let fixed = repair(&bytes);
     assert_eq!(report(&fixed).healthy, 10);
@@ -430,6 +431,209 @@ fn chunks_that_took_the_place_of_one_another_all_go_back() {
 }
 
 #[test]
+fn a_chunk_that_another_one_replaced_is_told_lost() {
+    // The address of 2 leads to 5, and its own data is gone.
+    let original = testkit::terrain(&chunks(10));
+    let mut bytes = original.clone();
+    let (start, end) = (offset(&bytes, 2), offset(&bytes, 3));
+    bytes[start..end].fill(0);
+    bytes.copy_within(5 * 4..6 * 4, 2 * 4);
+    let found = report(&bytes);
+    let told: Vec<_> = found.problems.iter().map(|p| (p.chunk, &p.remedy)).collect();
+    assert_eq!(told, [(ChunkPos::new(2, 0), &Remedy::Lost)]);
+    let fixed = repair(&bytes);
+    assert_eq!(report(&fixed).healthy, 9);
+    assert_eq!(compressed(&fixed, 5), compressed(&original, 5));
+
+    // Same address at a slot that never had a chunk: nothing is lost.
+    let mut bytes = original.clone();
+    bytes.copy_within(5 * 4..6 * 4, 700 * 4);
+    let found = report(&bytes);
+    assert_eq!((found.problems.len(), &found.problems[0].remedy), (1, &Remedy::Moved));
+    assert_eq!(repair(&bytes), original);
+}
+
+#[test]
+fn of_two_saves_in_the_wrong_places_the_last_one_goes_home() {
+    // 0 has an old save of itself, 1 the last one, and its own chunk is elsewhere.
+    let (old, new) = (Chunk::new(0, 0).updated(100), Chunk::new(0, 0).updated(900));
+    let mut bytes = testkit::terrain(&[old, Chunk::new(1, 0)]);
+    let sector = (bytes.len() / SECTOR) as u32;
+    let count = u32::from(bytes[3]);
+    let last = testkit::terrain(std::slice::from_ref(&new));
+    bytes.extend_from_slice(&last[2 * SECTOR..]);
+    bytes[4..8].copy_from_slice(&(sector << 8 | count).to_be_bytes());
+    assert_eq!(repair(&bytes), testkit::terrain(&[new.clone(), Chunk::new(1, 0)]));
+
+    // Two slots hold a save of a third one. Whatever their order, the last one wins.
+    for saves in [[100, 900], [900, 100]] {
+        let mut bytes = testkit::terrain(&chunks(2));
+        for (slot, updated) in saves.into_iter().enumerate() {
+            let save = testkit::terrain(&[Chunk::new(9, 0).updated(updated)]);
+            let sector = (bytes.len() / SECTOR) as u32;
+            bytes[slot * 4..][..4].copy_from_slice(&(sector << 8 | u32::from(save[9 * 4 + 3])).to_be_bytes());
+            bytes.extend_from_slice(&save[2 * SECTOR..]);
+        }
+        let fixed = repair(&bytes);
+        let facts = Facts::read(&content(&fixed, 9), Kind::Terrain).unwrap();
+        assert_eq!(facts.last_update, Some(900), "{saves:?}");
+        assert_eq!((report(&fixed).healthy, report(&fixed).is_damaged()), (3, false));
+        let all = Region::new(&fixed, ORIGIN, Kind::Terrain).strays(&[], NO_EXTERNAL).complete;
+        assert_eq!(all.len(), 4, "the old one stays in the file, without an address");
+    }
+}
+
+#[test]
+fn a_copy_that_may_be_old_is_not_called_the_last_one() {
+    // The last save was at the end of the file, which was cut.
+    let mut bytes = testkit::terrain(&chunks(3));
+    let old = testkit::terrain(&[Chunk::new(1, 0).updated(1)]);
+    let (start, end) = (offset(&bytes, 1), offset(&bytes, 2));
+    let sector = (bytes.len() / SECTOR) as u32;
+    let new = bytes[start..end].to_vec();
+    bytes[start..end].copy_from_slice(&old[2 * SECTOR..]);
+    let whole = bytes.clone();
+    bytes[4..7].copy_from_slice(&sector.to_be_bytes()[1..]);
+    let found = report(&bytes);
+    assert_eq!(
+        (&found.problems[0].fault, &found.problems[0].remedy),
+        (&Some(Fault::PastEnd), &Remedy::Earlier)
+    );
+
+    // No list of addresses, and what is left of the last save can still say its name.
+    let mut bytes = whole;
+    bytes.extend_from_slice(&new);
+    let at = bytes.len() - 3 * SECTOR;
+    bytes[at..].fill(0xff);
+    bytes[..SECTOR].fill(0);
+    let found = report(&bytes);
+    assert_eq!(found.problems[1].remedy, Remedy::Earlier, "{:?}", found.problems[1]);
+    assert!([0, 2].iter().all(|i| found.problems[*i].remedy == Remedy::Found));
+
+    // Two copies that nothing dates.
+    let cow = |name| {
+        testkit::file(ORIGIN, [(ChunkPos::new(0, 0), testkit::entities(ChunkPos::new(0, 0), Some(name)))])
+    };
+    let mut bytes = cow("one");
+    bytes.extend_from_slice(&cow("two")[2 * SECTOR..]);
+    bytes[..2 * SECTOR].fill(0);
+    let (found, _) = with_backups(&bytes, Kind::Entities, &[]);
+    assert_eq!(found.problems[0].remedy, Remedy::Earlier);
+}
+
+#[test]
+fn a_blank_sector_that_nobody_owns_casts_a_doubt() {
+    // The last save of 1 was blanked and its address taken by another one. An old
+    // save is further in the file, and only the hole tells that it is old.
+    let old = testkit::terrain(&[Chunk::new(1, 0).updated(1)]);
+    let mut bytes = testkit::terrain(&chunks(4));
+    bytes.extend_from_slice(&old[2 * SECTOR..]);
+    let mut lost_address = bytes.clone();
+    lost_address[4..8].copy_from_slice(&[0, 0, 0, 0xff]);
+    assert_eq!(report(&lost_address).problems[0].remedy, Remedy::Found, "the last of the two is there");
+
+    let (start, end) = (offset(&bytes, 1), offset(&bytes, 2));
+    bytes[start..end].fill(0);
+    bytes.copy_within(2 * 4..3 * 4, 4);
+    let found = report(&bytes);
+    assert_eq!((found.problems.len(), &found.problems[0].remedy), (1, &Remedy::Earlier));
+    assert!(found.problems[0].maybe_older());
+
+    // The hole of a chunk that still has its address is its own business.
+    let mut bytes = testkit::terrain(&chunks(4));
+    let (start, end) = (offset(&bytes, 1), offset(&bytes, 2));
+    bytes[start..end].fill(0);
+    bytes[2 * 4..3 * 4].copy_from_slice(&[0, 0, 0, 0xff]);
+    let found = report(&bytes);
+    let told: Vec<_> = found.problems.iter().map(|p| &p.remedy).collect();
+    assert_eq!(told, [&Remedy::Lost, &Remedy::Found]);
+}
+
+#[test]
+fn a_chunk_in_its_own_file_is_found_by_its_name() {
+    let big = Chunk::new(7, 0);
+    let stored = Stored { external: true, ..big.stored() };
+    let bytes =
+        testkit::file(ORIGIN, [(big.pos, stored.clone()), (ChunkPos::new(8, 0), Chunk::new(8, 0).stored())]);
+    let data = stored.data.into_owned();
+    let external = |pos: ChunkPos| (pos == ChunkPos::new(7, 0)).then(|| data.clone());
+
+    let mut wiped = bytes.clone();
+    wiped[..2 * SECTOR].fill(0);
+    let mut address = bytes.clone();
+    address[7 * 4..][..4].copy_from_slice(&[0xff, 0xff, 0xff, 1]);
+    let mut label = bytes.clone();
+    label[2 * SECTOR..3 * SECTOR].fill(0);
+    for damaged in [wiped, address, label] {
+        let region = Region::new(&damaged, ORIGIN, Kind::Terrain);
+        let diagnosis = diagnose(region, &external, &[], Options::default());
+        assert_eq!(diagnosis.report.problems[0].remedy, Remedy::Found);
+        let built = diagnosis.repair().unwrap();
+        assert_eq!(built.bytes[..SECTOR], bytes[..SECTOR]);
+        assert_eq!(built.external, [(big.pos, data.clone())]);
+    }
+
+    // The game deletes the file with the chunk, so this is worth a word.
+    let mut unlisted = bytes.clone();
+    unlisted[7 * 4..][..4].fill(0);
+    let region = Region::new(&unlisted, ORIGIN, Kind::Terrain);
+    let found = diagnose(region, &external, &[], Options::default()).report;
+    assert_eq!((found.unlisted, found.problems), (vec![big.pos], vec![]));
+}
+
+#[test]
+fn a_repair_keeps_the_chunks_that_nothing_lists() {
+    let original = testkit::terrain(&chunks(20));
+    let mut bytes = original.clone();
+    bytes[..10 * 4].fill(0);
+    let (start, end) = (offset(&original, 15), offset(&original, 16));
+    bytes[start..end].fill(0);
+    assert_eq!(report(&bytes).unlisted.len(), 10);
+
+    let fixed = repair(&bytes);
+    let found = report(&fixed);
+    assert_eq!((found.healthy, found.unlisted.len(), found.is_damaged()), (9, 10, false));
+    let options = Options { resurrect: true, ..Options::default() };
+    let region = Region::new(&fixed, ORIGIN, Kind::Terrain);
+    let back = diagnose(region, NO_EXTERNAL, &[], options).repair().unwrap().bytes;
+    assert!((0..10).all(|index| compressed(&back, index) == compressed(&original, index)));
+}
+
+#[test]
+fn a_chunk_with_all_its_blocks_and_chests_beats_an_older_one() {
+    let new = Chunk::new(0, 0).updated(90_000);
+    let nbt = new.nbt();
+    // Only the very end is missing.
+    let data = codec::deflate(&nbt[..nbt.len() - 1]);
+    let stored = Stored { scheme: codec::ZLIB, data: data.into(), external: false };
+    let mut bytes = testkit::file(ORIGIN, [(new.pos, stored)]);
+    let old = testkit::terrain(&[Chunk::new(0, 0).updated(1)]);
+    bytes.extend_from_slice(&old[2 * SECTOR..]);
+    for backups in [&[][..], &[&old[..]][..]] {
+        let (found, _) = with_backups(&bytes, Kind::Terrain, backups);
+        let remedy = &found.problems[0].remedy;
+        assert!(matches!(remedy, Remedy::Partial { chests: true, whole: false, .. }), "{remedy:?}");
+    }
+}
+
+#[test]
+fn what_only_a_mod_can_read_stays_without_its_header() {
+    let mut data = vec![0, 8];
+    data.extend(b"mod:zstd");
+    data.resize(9000, 0x55);
+    let foreign = Stored { scheme: codec::CUSTOM, data: data.into(), external: false };
+    let all = (0..6).map(|x| {
+        let pos = ChunkPos::new(x, 0);
+        (pos, if x == 3 { Chunk::new(3, 0).stored() } else { foreign.clone() })
+    });
+    let mut bytes = testkit::file(ORIGIN, all);
+    assert!(!report(&bytes).is_damaged());
+    bytes[..SECTOR].fill(0);
+    let found = report(&bytes);
+    assert!(found.is_damaged() && found.stays && look(&bytes).repair().is_none());
+}
+
+#[test]
 fn an_old_copy_never_replaces_a_complete_chunk() {
     let new = Chunk::new(0, 0).updated(90_000);
     let old = testkit::terrain(&[Chunk { sections: 3, ..Chunk::new(0, 0).updated(18_000) }]);
@@ -442,9 +646,10 @@ fn an_old_copy_never_replaces_a_complete_chunk() {
     length[2 * SECTOR + 1] = 0x7f;
     let mut checksum = bytes.clone();
     checksum[end - 1] ^= 0xff;
-    for (damaged, remedy) in
-        [(length, Remedy::Found), (checksum, Remedy::Partial { kept: 24, out_of: 24, whole: true })]
-    {
+    for (damaged, remedy) in [
+        (length, Remedy::Found),
+        (checksum, Remedy::Partial { kept: 24, out_of: 24, chests: true, whole: true }),
+    ] {
         let (found, fixed) = with_backups(&damaged, Kind::Terrain, &[&old]);
         assert_eq!(found.problems[0].remedy, remedy);
         assert_eq!(found.problems[0].older, None);

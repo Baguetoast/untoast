@@ -68,9 +68,29 @@ pub fn quote(path: &Path) -> String {
     quoted(&path.display().to_string(), cfg!(windows))
 }
 
+/// What was typed, this time to do it: with all its options, since without its
+/// `--backup` a repair would save less than what was just announced.
+pub fn for_real() -> String {
+    let typed: Vec<_> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    applied(typed, cfg!(windows))
+}
+
+fn applied(mut typed: Vec<String>, windows: bool) -> String {
+    if let Some(command) = typed.first_mut().filter(|command| *command == "check") {
+        *command = "repair".into();
+    }
+    // Nothing is an option after a lone `--`.
+    let end = typed.iter().position(|arg| arg == "--").unwrap_or(typed.len());
+    typed.insert(end, "--apply".into());
+    let typed: Vec<_> = typed.iter().map(|arg| quoted(arg, windows)).collect();
+    format!("untoast {}", typed.join(" "))
+}
+
 /// No name may turn into a command, whatever a stranger called the folder.
 fn quoted(text: &str, windows: bool) -> String {
-    if text.chars().all(|c| c.is_alphanumeric() || "/._-:".contains(c) || windows && c == '\\') {
+    if !text.is_empty()
+        && text.chars().all(|c| c.is_alphanumeric() || "/._-:".contains(c) || windows && c == '\\')
+    {
         return text.to_owned();
     }
     // What still means something between double quotes, in one Windows shell or the
@@ -148,6 +168,19 @@ impl Drop for Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_command_to_go_on_keeps_every_option() {
+        let next = |typed: &str| applied(typed.split(' ').map(str::to_owned).collect(), false);
+        assert_eq!(next("check world"), "untoast repair world --apply");
+        assert_eq!(next("repair world --backup old"), "untoast repair world --backup old --apply");
+        assert_eq!(
+            next("slim --keep=-5,0,5,9 -- -world"),
+            "untoast slim '--keep=-5,0,5,9' --apply -- -world"
+        );
+        assert_eq!(applied(vec!["check".into(), "it's".into()], false), r"untoast repair 'it'\''s' --apply");
+        assert_eq!(quoted("", false), "''");
+    }
 
     #[test]
     fn a_world_name_cannot_drive_the_terminal() {

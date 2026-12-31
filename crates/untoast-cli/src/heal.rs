@@ -49,6 +49,10 @@ pub struct Outcome {
     unfinished: Vec<String>,
     /// Backups that hold other worlds, but not this one.
     without_it: Vec<PathBuf>,
+    /// Backups that were used, although nothing proves that they are of this world.
+    unverified: Vec<PathBuf>,
+    /// Files too big to be opened. They may be fine.
+    unchecked: Vec<String>,
     applied: bool,
     /// How many times a file was written.
     written: usize,
@@ -114,8 +118,9 @@ pub fn run(root: Spot, alone: bool, settings: &Settings) -> Result<Outcome> {
         }
     }
 
+    let mut unchecked = Vec::new();
     let changes = if settings.apply { Some(Changes::begin(&world.root, settings.undo)?) } else { None };
-    let healed = heal(&world, &backups, settings, changes.as_ref());
+    let healed = heal(&world, &backups, settings, changes.as_ref(), &mut unchecked);
     let (regions, files) = match (healed, &changes) {
         (Err(error), Some(changes)) => return Err(changes.explain(error)),
         (healed, _) => healed?,
@@ -124,7 +129,7 @@ pub fn run(root: Spot, alone: bool, settings: &Settings) -> Result<Outcome> {
         changes.sweep(&world.unfinished);
     }
     drop(lock);
-    let level = world.level();
+    let level = world.level().unwrap_or_default();
     Ok(Outcome {
         name: level.name,
         version: level.version,
@@ -141,6 +146,8 @@ pub fn run(root: Spot, alone: bool, settings: &Settings) -> Result<Outcome> {
         links: world.links,
         unfinished: world.unfinished,
         without_it,
+        unverified: backups.iter().filter(|b| !b.verified).map(|b| b.world.root.path.clone()).collect(),
+        unchecked,
         applied: settings.apply,
         written: changes.as_ref().map_or(0, Changes::written),
         undo: changes.and_then(|changes| changes.undo_folder().map(ToOwned::to_owned)),
@@ -153,6 +160,7 @@ fn heal(
     backups: &[BackupIndex],
     settings: &Settings,
     changes: Option<&Changes>,
+    unchecked: &mut Vec<String>,
 ) -> Result<(Vec<RegionOutcome>, Vec<DatOutcome>)> {
     let progress = Progress::new("Reading region files", world.regions.len(), settings.json);
     let mut regions: Vec<RegionOutcome> = world
@@ -168,7 +176,13 @@ fn heal(
     regions.sort_by(|a, b| a.path.cmp(&b.path));
     let mut files = Vec::new();
     for (path, strict) in dats(world) {
-        files.extend(heal_dat(world, path, strict, backups, changes)?);
+        let outcome = heal_dat(world, path, strict, backups, changes)?;
+        // Nothing says that it is damaged, so no copy may replace it.
+        if matches!(outcome, Some(DatOutcome { fault: Some(DatFault::TooBig), .. })) {
+            unchecked.push(path.to_owned());
+            continue;
+        }
+        files.extend(outcome);
     }
     Ok((regions, files))
 }
@@ -301,6 +315,9 @@ fn heal_dat(
     if fault.is_none() && !missing {
         return Ok(None);
     }
+    if fault == Some(DatFault::TooBig) {
+        return Ok(Some(DatOutcome { path: path.to_owned(), fault, copy: None, error: None }));
+    }
     let mut copies = Vec::new();
     let twin = format!("{path}_old");
     match disk::read(&world.root.dir, &twin) {
@@ -308,6 +325,9 @@ fn heal_dat(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return unreadable(format!("{twin}: {e}")),
     }
+    // These files do not say when they were saved, but their world does.
+    let mut backups: Vec<_> = backups.iter().collect();
+    backups.sort_by_key(|backup| std::cmp::Reverse(backup.played));
     for backup in backups {
         let root = backup.world.root.path.display().to_string();
         match backup.dat(path) {
@@ -346,6 +366,13 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
         let text = format!("{} has no copy of this world, so it was not used here.", path.display());
         println!("{}", paint(WARN, text));
     }
+    for path in &outcome.unverified {
+        let text = format!(
+            "Nothing proves that {} is a backup of this world: one of the two has no level.dat with a seed.",
+            path.display()
+        );
+        println!("{}", paint(WARN, text));
+    }
     println!();
 
     let mut dimensions: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
@@ -381,7 +408,7 @@ fn print_problems(outcome: &Outcome, settings: &Settings) {
             (None, _) => println!("    {}", paint(BAD, "→ no good copy, left as it is")),
         }
     }
-    for RegionOutcome { path, report, error, .. } in &outcome.regions {
+    for RegionOutcome { path, kind, report, error, .. } in &outcome.regions {
         if let Some(error) = error {
             println!("  {}: {}", paint(BOLD, path), paint(BAD, format!("cannot be read, {error}")));
             println!("    {}", paint(BAD, "→ left as it is"));
@@ -393,7 +420,7 @@ fn print_problems(outcome: &Outcome, settings: &Settings) {
         let whole_file = match report.fault {
             Some(FileFault::HeaderWiped) => Some("the file header is blank"),
             Some(FileFault::HeaderCut) => Some("the file is cut before the end of its header"),
-            Some(FileFault::Emptied) => Some("the file is empty, but not in the backup"),
+            Some(FileFault::Emptied) => Some("the file is empty, but it had chunks"),
             Some(FileFault::Renamed { .. }) | None => None,
         };
         if let Some(what) = whole_file {
@@ -405,7 +432,7 @@ fn print_problems(outcome: &Outcome, settings: &Settings) {
         }
         let limit = if settings.verbose { usize::MAX } else { DETAILS };
         for problem in report.problems.iter().take(limit) {
-            let (style, remedy) = describe(problem, settings);
+            let (style, remedy) = describe(problem, *kind, settings);
             println!("    {problem}  {}", paint(style, format!("→ {remedy}")));
         }
         if report.problems.len() > limit {
@@ -425,15 +452,24 @@ impl DatOutcome {
     }
 }
 
-fn describe(problem: &Problem, settings: &Settings) -> (anstyle::Style, String) {
+fn describe(problem: &Problem, kind: Kind, settings: &Settings) -> (anstyle::Style, String) {
     let older = problem.older.map_or(String::new(), |gap| format!(", {} older", ui::duration(gap)));
     match &problem.remedy {
         Remedy::Found => (GOOD, "complete copy found in this file".into()),
+        Remedy::Earlier if problem.maybe_older() => {
+            (WARN, "complete copy found in this file, maybe not the last one".into())
+        }
         Remedy::Earlier => (GOOD, format!("an earlier save of it was still in this file{older}")),
         Remedy::Backup { number } => {
             (GOOD, format!("complete copy in {}{older}", settings.backups[*number].display()))
         }
         Remedy::Partial { whole: true, .. } => (GOOD, "readable, a few blocks may differ".into()),
+        Remedy::Partial { kept, out_of, .. } if kind == Kind::Entities => {
+            (WARN, format!("{kept} of its {} can be saved", plural(*out_of, "animal")))
+        }
+        Remedy::Partial { chests: true, .. } => {
+            (WARN, "all its blocks and chests can be saved, but not everything else".into())
+        }
         Remedy::Partial { kept, out_of, .. } if kept == out_of => {
             (WARN, "all its blocks can be saved, but not all its chests, signs and animals".into())
         }
@@ -441,7 +477,7 @@ fn describe(problem: &Problem, settings: &Settings) -> (anstyle::Style, String) 
             (WARN, format!("{kept} of its {out_of} sections can be saved"))
         }
         Remedy::Rebuilt => (GOOD, "harmless, the game rebuilds it".into()),
-        Remedy::Moved => (GOOD, "back to its own place".into()),
+        Remedy::Moved => (GOOD, "one address too many, taken out".into()),
         Remedy::Left => (WARN, "left as it is".into()),
         Remedy::Lost => (BAD, "nothing left, the game will generate it again".into()),
     }
@@ -458,12 +494,24 @@ fn print_notes(outcome: &Outcome) {
             ));
         }
     }
+    // The list of a whole file does not go blank every day.
+    let blank = |r: &&RegionOutcome| {
+        let Report { healthy, unknown, problems, unlisted, .. } = &r.report;
+        healthy + unknown + problems.len() == 0 && unlisted.len() > 1
+    };
+    let names: Vec<_> = outcome.regions.iter().filter(blank).map(|r| r.path.clone()).collect();
+    if !names.is_empty() {
+        notes.push(format!("No chunk is listed any more in {}, but some are still there.", ui::some(&names)));
+    }
     let unlisted: usize = outcome.regions.iter().map(|r| r.report.unlisted.len()).sum();
     if unlisted > 0 {
         notes.push(format!(
             "{} no longer listed by their file can still be read. Usually deleted on purpose; if not, use repair --resurrect.",
             plural(unlisted, "chunk")
         ));
+    }
+    if !outcome.unchecked.is_empty() {
+        notes.push(format!("Too big to be checked, left alone: {}.", ui::some(&outcome.unchecked)));
     }
     let unknown: usize = outcome.regions.iter().map(|r| r.report.unknown).sum();
     if unknown > 0 {
@@ -495,7 +543,8 @@ fn print_summary(outcome: &Outcome, settings: &Settings) {
     let whole = tally(|r| {
         matches!(r, Remedy::Found | Remedy::Moved | Remedy::Rebuilt | Remedy::Partial { whole: true, .. })
     });
-    let older = tally(|r| matches!(r, Remedy::Earlier | Remedy::Backup { .. }));
+    let maybe = outcome.regions.iter().flat_map(|r| &r.report.problems).filter(|p| p.maybe_older()).count();
+    let older = tally(|r| matches!(r, Remedy::Earlier | Remedy::Backup { .. })) - maybe;
     let partial = tally(|r| matches!(r, Remedy::Partial { whole: false, .. }));
     let left = tally(|r| *r == Remedy::Left);
     let lost = tally(|r| *r == Remedy::Lost);
@@ -512,7 +561,12 @@ fn print_summary(outcome: &Outcome, settings: &Settings) {
             paint(BOLD, plural(outcome.damaged, "damaged chunk")),
             paint(DIM, format!("in {}.", plural(files, "file"))),
             if outcome.applied { "Saved" } else { "Can be saved" },
-            list(&[(whole, " whole"), (older, " from an older copy"), (partial, " in part")]),
+            list(&[
+                (whole, " whole"),
+                (maybe, " whole but maybe not as last saved"),
+                (older, " from an older copy"),
+                (partial, " in part")
+            ]),
             list(&[(lost, "")]),
             if left > 0 { format!(" Left as they are: {}.", ui::count(left)) } else { String::new() }
         );
@@ -525,17 +579,14 @@ fn print_summary(outcome: &Outcome, settings: &Settings) {
         );
     }
     if !outcome.applied {
-        println!(
-            "  Nothing was changed. To repair: {}",
-            paint(BOLD, format!("untoast repair {} --apply", quote(&outcome.world)))
-        );
+        println!("  Nothing was changed. To repair: {}", paint(BOLD, ui::for_real()));
         return;
     }
     let copied = outcome.files.iter().any(|file| file.copy.is_some());
     match outcome.written {
         0 => println!("  {}", paint(WARN, "Nothing could be repaired, so nothing was changed.")),
         _ if !outcome.fixed() => println!("  {}", paint(WARN, "Repaired what could be. The rest is above.")),
-        _ if whole + older + partial == 0 && !copied => {
+        _ if whole + maybe + older + partial == 0 && !copied => {
             println!("  {}", paint(WARN, "Taken out. The game will generate these places again."));
         }
         _ => println!("  {}", paint(GOOD, "Repaired.")),

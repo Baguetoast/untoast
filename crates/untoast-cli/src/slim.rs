@@ -41,6 +41,8 @@ pub struct Outcome {
     dimensions: Vec<Dimension>,
     /// Files left alone because they are damaged.
     skipped: Vec<String>,
+    /// Chunks that their file no longer lists, but still holds.
+    unlisted: usize,
     /// Links that were not followed.
     links: Vec<String>,
     applied: bool,
@@ -69,6 +71,8 @@ enum Reason {
 struct Seen {
     /// Damaged or renamed, so it must not be rewritten.
     frozen: bool,
+    /// Listed nowhere, but must stay in the file.
+    loose: Vec<ChunkPos>,
     what: What,
 }
 
@@ -81,7 +85,9 @@ enum What {
 impl Outcome {
     /// Whether everything could be looked at.
     pub fn complete(&self) -> bool {
-        let unreadable = |d: &Dimension| matches!(d.left_alone, Some(Reason::Unreadable(_)));
+        let unreadable = |d: &Dimension| {
+            matches!(d.left_alone, Some(Reason::Unreadable(_) | Reason::Doubt(Doubt::NoSpawn)))
+        };
         self.skipped.is_empty() && !self.dimensions.iter().any(unreadable)
     }
 }
@@ -118,10 +124,14 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
     let mut terrain: BTreeMap<&str, Vec<Summary>> = BTreeMap::new();
     let mut pets: HashMap<&str, Vec<ChunkPos>> = HashMap::new();
     let mut skipped = Vec::new();
+    let mut loose: HashMap<&str, Vec<ChunkPos>> = HashMap::new();
     for (file, seen) in files.iter().zip(seen) {
-        let Some(Seen { frozen, what }) = seen else {
+        let Some(Seen { frozen, loose: stay, what }) = seen else {
             continue;
         };
+        if !stay.is_empty() {
+            loose.insert(&file.path, stay);
+        }
         if frozen {
             skipped.push(file.path.clone());
         }
@@ -139,7 +149,7 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
             let tally = Tally { chunks: summaries.iter().map(|s| s.present.len()).sum(), ..Tally::default() };
             dimensions.push(Dimension { path: (*dimension).to_owned(), tally, left_alone: Some(reason) });
         };
-        if let Some(doubt) = Doubt::about(dimension, summaries).filter(|_| !named) {
+        if let Some(doubt) = Doubt::about(dimension, summaries, level.is_some()).filter(|_| !named) {
             leave(Reason::Doubt(doubt));
             continue;
         }
@@ -155,7 +165,7 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
                 continue;
             }
         };
-        protected.extend(level.spawn_chunks(dimension));
+        protected.extend(level.iter().flat_map(|level| level.spawn_chunks(dimension)));
         protected.extend(pets.remove(dimension).unwrap_or_default());
         let options = Options { structures, ..settings.options.clone() };
         let Plan { remove, tally } = plan(summaries, &protected, &options);
@@ -170,7 +180,8 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
     let trimmed = files.par_iter().try_for_each(|file| {
         let size = match plans.get(file.dimension.as_str()) {
             Some(plan) if !skipped.contains(&file.path) => {
-                trim(&world, file, plan.get(&file.pos).unwrap_or(&nothing), changes.as_ref())?
+                let loose = loose.get(file.path.as_str()).map_or(&[][..], Vec::as_slice);
+                trim(&world, file, plan.get(&file.pos).unwrap_or(&nothing), loose, changes.as_ref())?
             }
             _ => file.size,
         };
@@ -187,6 +198,7 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
     }
     drop(lock);
 
+    let level = level.unwrap_or_default();
     Ok(Outcome {
         name: level.name,
         version: level.version,
@@ -194,6 +206,7 @@ pub fn run(root: Spot, settings: &Settings) -> Result<Outcome> {
         after: after.into_inner(),
         dimensions,
         skipped,
+        unlisted: loose.values().map(Vec::len).sum(),
         links: world.links,
         applied: changes.as_ref().is_some_and(|changes| changes.written() > 0),
         undo: changes.and_then(|changes| changes.undo_folder().map(ToOwned::to_owned)),
@@ -221,6 +234,7 @@ fn look(world: &World, file: &RegionFile) -> Result<Option<Seen>> {
     let summary = Summary::new(&diagnosis, file.pos);
     Ok(Some(Seen {
         frozen: summary.frozen,
+        loose: diagnosis.loose().to_vec(),
         what: match file.kind {
             Kind::Terrain => What::Terrain(Box::new(summary)),
             _ => What::Pets(cared_for(&diagnosis, file.pos)),
@@ -229,7 +243,13 @@ fn look(world: &World, file: &RegionFile) -> Result<Option<Seen>> {
 }
 
 /// Gives the new size.
-fn trim(world: &World, file: &RegionFile, remove: &ChunkSet, changes: Option<&Changes>) -> Result<u64> {
+fn trim(
+    world: &World,
+    file: &RegionFile,
+    remove: &ChunkSet,
+    loose: &[ChunkPos],
+    changes: Option<&Changes>,
+) -> Result<u64> {
     let bytes = world.read(&file.path)?;
     let externals = world.externals(file);
     let external = |pos| externals.get(pos);
@@ -239,7 +259,7 @@ fn trim(world: &World, file: &RegionFile, remove: &ChunkSet, changes: Option<&Ch
     }
     let gone: Vec<ChunkPos> =
         remove.iter().filter(|index| region.is_external(*index)).map(|index| file.pos.chunk(index)).collect();
-    let built = slim::trim(region, &external, remove);
+    let built = slim::trim(region, &external, remove, loose);
     if let Some(error) = externals.error() {
         bail!("cannot read {error}");
     }
@@ -277,6 +297,9 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
                 Reason::Doubt(Doubt::Unvisited) => {
                     "Nobody ever went there: it may be a map made in an editor."
                 }
+                Reason::Doubt(Doubt::NoSpawn) => {
+                    "level.dat cannot be read, and it says where the spawn is. Run untoast repair first."
+                }
             };
             println!(
                 "    {}",
@@ -307,6 +330,14 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
         );
     }
 
+    if outcome.unlisted > 0 {
+        let text = format!(
+            "{} no longer listed by their file can still be read, and stay in it. To see them again: untoast repair --resurrect.",
+            plural(outcome.unlisted, "chunk")
+        );
+        println!("\n  {}", paint(DIM, text));
+    }
+
     let saved = outcome.before.saturating_sub(outcome.after);
     let percent = if outcome.before == 0 { 0.0 } else { saved as f64 * 100.0 / outcome.before as f64 };
     println!(
@@ -326,9 +357,6 @@ pub fn print(outcome: &Outcome, settings: &Settings) {
     } else if !settings.apply {
         println!("  The game makes these places again if somebody goes there. It cannot do that for a map");
         println!("  made in an editor such as WorldPainter: do not slim one.");
-        println!(
-            "  Nothing was changed. To do it: {}",
-            paint(BOLD, format!("untoast slim {} --apply", quote(&outcome.world)))
-        );
+        println!("  Nothing was changed. To do it: {}", paint(BOLD, ui::for_real()));
     }
 }

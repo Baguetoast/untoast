@@ -666,3 +666,127 @@ fn slim_without_an_undo_folder_says_so_only_when_it_wrote() {
     assert!(text.contains("Nothing to remove") && !text.contains("Done"), "{text}");
     assert_eq!(world.snapshot(), before);
 }
+
+#[test]
+fn a_file_too_big_to_open_is_never_replaced() {
+    let mut big = Writer::root();
+    big.long_array("everything", &vec![7; 9 << 20]);
+    let big = gzip(&big.finish());
+    let world = World::new(&[(OLD, terrain(&chunks())), ("data/mod.dat", big)]);
+    let backup = World::new(&[(OLD, terrain(&chunks())), ("data/mod.dat", level("old"))]);
+    let before = world.snapshot();
+    let (path, backup) = (world.root.to_str().unwrap(), backup.root.to_str().unwrap());
+    let text = run(&["repair", path, "--backup", backup, "--apply"], 0);
+    assert!(text.contains("Too big to be checked") && text.contains("data/mod.dat"), "{text}");
+    assert_eq!(world.snapshot(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_finds_its_world_whatever_the_names() {
+    // As in a container: the undo folder has to go into the world, which has a
+    // folder of the same name.
+    let mut bytes = terrain(&chunks());
+    halve(&mut bytes, 1);
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["data", "a.untoast-b"] {
+        let above = dir.path().join(format!("above {name}"));
+        let root = above.join(name);
+        fs::create_dir_all(root.join("region")).unwrap();
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(OLD), &bytes).unwrap();
+        fs::write(root.join("level.dat"), []).unwrap();
+        fs::write(root.join("level.dat_old"), level("Home")).unwrap();
+        let inside = name == "data";
+        if inside && !forbid(&above, 0o500) {
+            continue;
+        }
+        run(&["repair", root.to_str().unwrap(), "--apply"], 0);
+        forbid(&above, 0o700);
+        assert_eq!(healthy(&fs::read(root.join(OLD)).unwrap()), 6);
+        let folder = if inside { &root } else { &above };
+        let is_undo =
+            |path: &PathBuf| path.to_string_lossy().rsplit('/').next().unwrap().contains(".untoast-2");
+        let undo = fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).find(is_undo).unwrap();
+        run(&["undo", undo.to_str().unwrap()], 0);
+        assert_eq!(fs::read(root.join(OLD)).unwrap(), bytes, "{name}");
+        assert_eq!(fs::read(root.join("level.dat")).unwrap(), b"", "{name}");
+        assert!(!undo.exists() && !root.join(name).join("level.dat").exists());
+    }
+}
+
+#[test]
+fn undo_sweeps_what_a_stopped_run_did_not_announce() {
+    let mut bytes = terrain(&chunks());
+    halve(&mut bytes, 1);
+    let world = World::new(&[(OLD, bytes)]);
+    let before = world.snapshot();
+    run(&["repair", world.root.to_str().unwrap(), "--apply"], 0);
+    world.put("region/r.5.5.mca.untoast-tmp", &[1; 100]);
+    run(&["undo", world.undo_folder().unwrap().to_str().unwrap()], 0);
+    assert_eq!(world.snapshot(), before);
+}
+
+#[test]
+fn chunks_that_no_list_names_survive_a_repair_and_a_slim() {
+    let mut bytes = terrain(&chunks());
+    let good = bytes.clone();
+    bytes[..3 * 4].fill(0);
+    halve(&mut bytes, 4);
+    let world = World::new(&[(OLD, bytes)]);
+    let path = world.root.to_str().unwrap();
+    assert!(run(&["repair", path, "--apply", "--no-undo"], 0).contains("3 chunks no longer listed"));
+    assert!(run(&["slim", path, "--apply", "--no-undo"], 0).contains("3 chunks no longer listed"));
+    run(&["repair", path, "--resurrect", "--apply", "--no-undo"], 0);
+    let now = world.get(OLD);
+    assert!((0..4).all(|x| now[stored(&now, x)] == good[stored(&good, x)]));
+}
+
+#[test]
+fn slim_leaves_the_overworld_alone_without_a_spawn() {
+    let world = mostly_empty();
+    world.put("level.dat", &[0; 500]);
+    let before = world.snapshot();
+    let path = world.root.to_str().unwrap();
+    let text = run(&["slim", path, "--apply"], 1);
+    assert!(text.contains("it says where the spawn is"), "{text}");
+    assert_eq!(world.snapshot(), before);
+    assert!(removed(&world, &["--dimension", "Overworld"], 0)[0]["removed"].as_u64() > Some(0));
+}
+
+#[test]
+fn a_backup_that_proves_nothing_is_used_with_a_word() {
+    let good = terrain(&chunks());
+    let mut bytes = good.clone();
+    halve(&mut bytes, 1);
+    let world = World::new(&[(OLD, bytes), ("level.dat", level_with_seed("Home", 1))]);
+    let path = world.root.to_str().unwrap();
+    for (seed, told) in [(level("Home"), true), (level_with_seed("Home", 1), false)] {
+        let backup = World::new(&[(OLD, good.clone()), ("level.dat", seed)]);
+        let args = ["repair", path, "--backup", backup.root.to_str().unwrap()];
+        let text = run(&args, 1);
+        assert_eq!(text.contains("Nothing proves"), told, "{text}");
+        #[cfg(unix)]
+        assert!(text.contains(&format!("untoast {} --apply", args.join(" "))), "{text}");
+    }
+}
+
+#[test]
+fn a_player_comes_from_the_last_backup() {
+    let player = "playerdata/0f1e2d3c-0000-4000-8000-000000000000.dat";
+    let played = |time: i64| {
+        let mut w = Writer::root();
+        w.compound("Data");
+        w.long("LastPlayed", time);
+        w.end();
+        gzip(&w.finish())
+    };
+    let backup = |time, name| World::new(&[("level.dat", played(time)), (player, level(name))]);
+    let (old, recent) = (backup(1000, "old"), backup(2000, "recent"));
+    for order in [[&old, &recent], [&recent, &old]] {
+        let world = World::new(&[(OLD, terrain(&chunks())), (player, vec![0; 900])]);
+        let [a, b] = order.map(|backup| backup.root.to_str().unwrap());
+        run(&["repair", world.root.to_str().unwrap(), "--backup", a, "--backup", b, "--apply"], 0);
+        assert_eq!(world.get(player), level("recent"));
+    }
+}
