@@ -336,17 +336,20 @@ function showDamage() {
   const verdict = $("#verdict");
   verdict.dataset.state = rows.length ? "damaged" : "healthy";
   verdict.textContent = rows.length
-    ? `${chunks ? plural(chunks, "damaged chunk") : plural(rows.length, "damaged file")}, in ${plural(files, "file")}. ${number.format(healthy)} are fine.`
+    ? `${chunks ? plural(chunks, "damaged chunk") : plural(rows.length, "damaged file")}, in ${plural(files, "file")}. ${number.format(healthy)} ${healthy === 1 ? "is" : "are"} fine.`
     : `Nothing is damaged. All ${plural(healthy, "chunk")} read fine.`;
 
   $("#damage").hidden = !rows.length;
   $("#details").hidden = !rows.length;
+  let named = false;
+  // "4 chunks", then only "3", "2"…
+  const some = (count) => (named ? number.format(count) : ((named = true), plural(count, "chunk")));
   $("#outcome").textContent = [
-    tally.whole && `${plural(tally.whole, "chunk")} can be saved whole`,
-    tally.older && `${number.format(tally.older)} from an older copy`,
-    tally.part && `${number.format(tally.part)} in part`,
-    tally.left && `${number.format(tally.left)} left as ${tally.left === 1 ? "it is" : "they are"}`,
-    tally.lost && `${number.format(tally.lost)} ${tally.lost === 1 ? "is" : "are"} lost and will be generated again`,
+    tally.whole && `${some(tally.whole)} can be saved whole`,
+    tally.older && `${some(tally.older)} can come back from an older copy`,
+    tally.part && `${some(tally.part)} can be saved in part`,
+    tally.left && `${some(tally.left)} will stay as ${tally.left === 1 ? "it is" : "they are"}`,
+    tally.lost && `${some(tally.lost)} ${tally.lost === 1 ? "is" : "are"} lost and will be generated again`,
   ].filter(Boolean).join(", ") + (chunks ? "." : "");
   showNotes();
   $("#backup-hint").hidden = !(tally.part || tally.lost || rows.some(({ state }) => state === "lost"));

@@ -117,6 +117,19 @@ fn a_file_full_of_structures_is_planned_quickly() {
 }
 
 #[test]
+fn a_structure_as_wide_as_the_world_is_planned_quickly() {
+    let far =
+        |shift: i32| Area { min: ChunkPos::new(-134_000_000 + shift, 5), max: ChunkPos::new(134_000_000, 9) };
+    let bytes = region(&[(3, 7)], |c| c);
+    let options = Options { structures: (0..1000).map(far).collect(), ..options(0) };
+    let start = std::time::Instant::now();
+    let plan = plan(&[summary(&bytes, ORIGIN)], &[], &options);
+    // Everything it covers stays, nothing else.
+    assert!(!removed(&plan, 31, 9) && removed(&plan, 31, 10));
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+#[test]
 fn structures_from_old_worlds_count_too() {
     let bytes = region(&[(9, 4)], |c| c);
     let village = Area { min: ChunkPos::new(4, 4), max: ChunkPos::new(9, 5) };

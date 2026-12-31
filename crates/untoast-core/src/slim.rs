@@ -202,13 +202,28 @@ struct Structures {
 impl Structures {
     fn new(terrain: &[Summary], options: &Options) -> Self {
         let known = terrain.iter().flat_map(|summary| &summary.structures).chain(&options.structures);
-        let known: HashSet<Area> = known.copied().collect();
-        let mut waiting: HashMap<RegionPos, Vec<Area>> = HashMap::new();
-        for area in known {
-            area.regions().for_each(|region| waiting.entry(region).or_default().push(area));
-        }
+        let (huge, known): (HashSet<Area>, HashSet<Area>) = known.copied().partition(|area| area.is_huge());
+        // Each of these could cover the whole world: one is enough.
+        let huge = huge.into_iter().reduce(Area::join);
+
         let chunks = |s: &Summary| s.present.iter().map(|index| s.pos.chunk(index)).collect();
-        Self { waiting, missing: terrain.iter().map(|s| (s.pos, chunks(s))).collect() }
+        let missing = terrain.iter().map(|s| (s.pos, chunks(s))).collect();
+        let mut structures = Self { waiting: HashMap::new(), missing };
+        for area in known.into_iter().chain(huge) {
+            for region in structures.regions(area) {
+                structures.waiting.entry(region).or_default().push(area);
+            }
+        }
+        structures
+    }
+
+    /// The regions of the world that an area reaches.
+    fn regions(&self, area: Area) -> Vec<RegionPos> {
+        if area.is_huge() {
+            self.missing.keys().copied().filter(|region| area.touches(*region)).collect()
+        } else {
+            area.regions().filter(|region| self.missing.contains_key(region)).collect()
+        }
     }
 
     /// Adds every structure that these chunks touch, then those that touch these,
@@ -219,9 +234,12 @@ impl Structures {
             let Some(waiting) = self.waiting.get_mut(&pos.region()) else {
                 continue;
             };
-            for area in waiting.extract_if(.., |area| area.contains(pos)) {
-                for region in area.regions() {
-                    let missing = self.missing.entry(region).or_default();
+            let touched: Vec<Area> = waiting.extract_if(.., |area| area.contains(pos)).collect();
+            for area in touched {
+                for region in self.regions(area) {
+                    let Some(missing) = self.missing.get_mut(&region) else {
+                        continue;
+                    };
                     let new = missing.extract_if(.., |pos| area.contains(*pos)).filter(|pos| add(*pos));
                     let before = chunks.len();
                     chunks.extend(new);

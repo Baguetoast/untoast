@@ -37,8 +37,11 @@ impl Kind {
 }
 
 /// Real chunks start a handful of structures. A file made on purpose could hold
-/// millions, and use up the memory.
-const MAX_STRUCTURES: usize = 256;
+/// millions, and use up the memory: beyond this, they count as one large one.
+const MAX_STRUCTURES: usize = 16;
+
+/// In chunks. No structure is wider. Beyond that the box is garbage.
+const MAX_WIDTH: i64 = 128;
 
 /// A rectangle of chunks, both ends included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,16 +55,27 @@ impl Area {
         (self.min.z..=self.max.z).flat_map(move |z| (self.min.x..=self.max.x).map(move |x| ChunkPos { x, z }))
     }
 
+    /// Wider than any structure: garbage, or a trap. Never go through its regions.
+    pub fn is_huge(self) -> bool {
+        let wide = |min: i32, max: i32| i64::from(max) - i64::from(min) > MAX_WIDTH;
+        wide(self.min.x, self.max.x) || wide(self.min.z, self.max.z)
+    }
+
     pub fn regions(self) -> impl Iterator<Item = RegionPos> {
         let (min, max) = (self.min.region(), self.max.region());
         (min.z..=max.z).flat_map(move |z| (min.x..=max.x).map(move |x| RegionPos { x, z }))
+    }
+
+    pub fn touches(self, region: RegionPos) -> bool {
+        let (min, max) = (self.min.region(), self.max.region());
+        (min.x..=max.x).contains(&region.x) && (min.z..=max.z).contains(&region.z)
     }
 
     pub fn contains(self, pos: ChunkPos) -> bool {
         (self.min.x..=self.max.x).contains(&pos.x) && (self.min.z..=self.max.z).contains(&pos.z)
     }
 
-    fn join(self, other: Self) -> Self {
+    pub(crate) fn join(self, other: Self) -> Self {
         Self {
             min: ChunkPos::new(self.min.x.min(other.min.x), self.min.z.min(other.min.z)),
             max: ChunkPos::new(self.max.x.max(other.max.x), self.max.z.max(other.max.z)),
@@ -75,8 +89,7 @@ impl Area {
         }
         let mut next = || bb.next().expect("six values");
         let (min_x, _, min_z, max_x, _, max_z) = (next(), next(), next(), next(), next(), next());
-        // No structure is wider than 128 chunks. Beyond that the box is garbage.
-        let sane = |min: i32, max: i32| (0..2048).contains(&(max as i64 - min as i64));
+        let sane = |min: i32, max: i32| (0..MAX_WIDTH * 16).contains(&(max as i64 - min as i64));
         (sane(min_x, max_x) && sane(min_z, max_z)).then(|| Self {
             min: ChunkPos::new(min_x >> 4, min_z >> 4),
             max: ChunkPos::new(max_x >> 4, max_z >> 4),
@@ -184,8 +197,10 @@ impl Facts {
             }),
             _ => r.skip(tag),
         })?;
-        if self.structures.len() < MAX_STRUCTURES {
-            self.structures.extend(area);
+        let full = self.structures.len() >= MAX_STRUCTURES;
+        match (self.structures.last_mut(), area) {
+            (Some(last), Some(area)) if full => *last = last.join(area),
+            _ => self.structures.extend(area),
         }
         Ok(())
     }

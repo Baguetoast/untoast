@@ -126,6 +126,10 @@ a,
   color: var(--soft);
 }
 
+.small:empty {
+  display: none;
+}
+
 /* Buttons */
 
 button,
